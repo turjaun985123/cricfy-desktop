@@ -1,4 +1,4 @@
-name: RE (Cricfy TV APK census + deep round 2)
+name: RE (Cricfy TV APK census + deep rounds 2-3)
 
 # Reverse-engineering slice: REA (rea-agents) Android evidence + direct
 # JADX decompile + redacted census + deep census (defpackage mapping,
@@ -49,7 +49,7 @@ jobs:
   re:
     name: REA + JADX census
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -254,6 +254,59 @@ jobs:
           ls -la out/deep || true
           head -n 160 out/deep/deep-census.md || true
 
+      # Round 3 tools: CFR + baksmali (pin-by-version, computed SHA-256
+      # recorded; no published digest) and Ghidra 11.4.2 (published
+      # SHA-256 verified; JDK 21/Jython analyzeHeadless route).
+      - name: Download round-3 tools (CFR, baksmali, Ghidra)
+        id: r3tools
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set -x
+          curl -fL --retry 3 -o tools/cfr-0.152.jar https://github.com/leibnitz27/cfr/releases/download/0.152/cfr-0.152.jar || true
+          curl -fL --retry 3 -o tools/baksmali-3.0.9-fat-release.jar https://github.com/baksmali/smali/releases/download/3.0.9/baksmali-3.0.9-fat-release.jar || true
+          curl -fL --retry 3 -o work/ghidra.zip https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.4.2_build/ghidra_11.4.2_PUBLIC_20250826.zip || true
+          sha256sum tools/cfr-0.152.jar tools/baksmali-3.0.9-fat-release.jar work/ghidra.zip 2>/dev/null | tee out/deep/round3-tools-sha256.txt || true
+          echo "795a02076af16257bd6f3f4736c4fc152ce9ff1f95df35cd47e2adc086e037a6  work/ghidra.zip" | sha256sum -c - || echo "::warning::Ghidra SHA-256 mismatch or missing; native leg will record it"
+          mkdir -p tools/ghidra-extract
+          unzip -q work/ghidra.zip -d tools/ghidra-extract || true
+          ls tools/ghidra-extract || true
+          ls -la tools/ || true
+
+      - name: Round 3 sources (clustering v2, config/player/ads/screens)
+        id: r3sources
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          python3 re/deep3_sources.py --apk "${APK_PATH}" --jadx-dir out/jadx --out-dir out/deep
+          head -n 120 out/deep/deep3-sources.md || true
+
+      - name: Round 3 failed classes + dataf census
+        id: r3failed
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          python3 re/deep3_failed_dataf.py --apk "${APK_PATH}" --jadx-dir out/jadx --out-dir out/deep --tools-dir tools
+          head -n 120 out/deep/deep3-failed-dataf.md || true
+
+      - name: Round 3 native (ELF census + Ghidra headless)
+        id: r3native
+        continue-on-error: true
+        timeout-minutes: 35
+        run: |
+          GHIDRA_DIR="$(find tools/ghidra-extract -maxdepth 1 -type d -name 'ghidra_*' | head -1)"
+          echo "GHIDRA_DIR=${GHIDRA_DIR}"
+          python3 re/deep3_native.py --apk "${APK_PATH}" --out-dir out/deep --ghidra-dir "${GHIDRA_DIR}" --java-home "${JAVA_HOME}"
+          head -n 120 out/deep/deep3-native.md || true
+
+      - name: Round 3 REA deep (JNI bindings, class/method, references)
+        id: r3rea
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          python3 re/rea_deep.py --apk "${APK_PATH}" --out-dir out/deep --jadx-dir out/jadx --call-timeout 300 --deadline-seconds 1500
+          head -n 120 out/deep/deep3-rea.md || true
+
       - name: Step summary (REA verdict + census headline)
         if: always()
         env:
@@ -262,6 +315,10 @@ jobs:
           JADX_OUTCOME: ${{ steps.jadx.outcome }}
           CENSUS_OUTCOME: ${{ steps.census.outcome }}
           DEEP_OUTCOME: ${{ steps.deep.outcome }}
+          R3SOURCES_OUTCOME: ${{ steps.r3sources.outcome }}
+          R3FAILED_OUTCOME: ${{ steps.r3failed.outcome }}
+          R3NATIVE_OUTCOME: ${{ steps.r3native.outcome }}
+          R3REA_OUTCOME: ${{ steps.r3rea.outcome }}
         run: |
           {
             echo "## Cricfy TV APK RE"
@@ -273,6 +330,10 @@ jobs:
             echo "| JADX decompile step | ${JADX_OUTCOME} |"
             echo "| census step | ${CENSUS_OUTCOME} |"
             echo "| deep census step | ${DEEP_OUTCOME} |"
+            echo "| round3 sources | ${R3SOURCES_OUTCOME} |"
+            echo "| round3 failed+dataf | ${R3FAILED_OUTCOME} |"
+            echo "| round3 native/Ghidra | ${R3NATIVE_OUTCOME} |"
+            echo "| round3 REA deep | ${R3REA_OUTCOME} |"
             echo ""
             if [ -f out/rea/rea-status.json ]; then
               echo "### REA"
