@@ -1,0 +1,15 @@
+# APK + RE evidence (CI artifacts only, never committed)
+*.apk
+out/
+evidence/
+*.dex
+# Rust / Tauri
+target/
+app/src-tauri/target/
+app/src-tauri/gen/
+# Node / Vite
+node_modules/
+app/dist/
+# Misc
+.DS_Store
+*.log

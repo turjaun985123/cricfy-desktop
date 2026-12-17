@@ -1,0 +1,296 @@
+name: RE (Cricfy TV APK census)
+
+# Reverse-engineering slice: REA (rea-agents) Android evidence + direct
+# JADX decompile + redacted census, all on GitHub Actions. No APK is
+# committed; it is downloaded in-job and gated by size + SHA-256.
+# No stream URLs / keys / tokens may reach the artifact: every script
+# under re/ redacts to scheme://host/<first-segment-pattern>.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jadx_mcp_url:
+        description: "Override jadx-headless-mcp JAR URL (only if doctor extraction fails)"
+        required: false
+        type: string
+      jadx_mcp_sha256:
+        description: "Override expected jadx-headless-mcp JAR SHA-256"
+        required: false
+        type: string
+  push:
+    paths:
+      - "re/**"
+      - ".github/workflows/re.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: re-cricfy
+  cancel-in-progress: false
+
+env:
+  APK_URL: "https://cricfytvap.com.co/app/Crikfy_V7.5.apk"
+  APK_PATH: "work/Crikfy_V7.5.apk"
+  APK_EXPECTED_SIZE: "20168036"
+  APK_EXPECTED_SHA256: "43293f09dcd1a7090b9469305f90b46944fffaf440329c1b9e7876698b31b8ba"
+  REA_VERSION: "7.2.0"
+  # REA jadx provider knobs (see re/README.md). JAVA_HOME is set by
+  # setup-java; REA_JADX_MCP_JAR is exported by re/bootstrap_jadx.py.
+  REA_JADX_HEAP_MIB: "2048"
+  REA_JADX_OPERATION_TIMEOUT_MS: "600000"
+
+jobs:
+  re:
+    name: REA + JADX census
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # Full JDK 21 (>= 17 required by REA's jadx provider, jdk.compiler
+      # included in the temurin JDK). Also exports JAVA_HOME.
+      - name: Setup Java (Temurin 21, full JDK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Prepare directories
+        run: mkdir -p out/rea work tools
+
+      - name: Install REA (rea-agents@${{ env.REA_VERSION }})
+        run: |
+          set -o pipefail
+          npm install -g "rea-agents@${REA_VERSION}" 2>&1 | tee out/rea/npm-install.log
+          command -v rea
+          rea --version 2>&1 | tee out/rea/rea-version.txt || true
+          rea --help > out/rea/rea-help.txt 2>&1 || true
+          echo "--- rea --help (first 80 lines) ---"
+          head -n 80 out/rea/rea-help.txt || true
+
+      # Doctor FIRST: exact jadx-headless-mcp JAR version/SHA come from
+      # this output at runtime, never hardcoded. Doctor may exit nonzero
+      # while the JAR is still missing; capture output either way.
+      - name: REA doctor (jadx provider)
+        run: |
+          set +e
+          rea doctor --provider jadx --json > out/rea/doctor-jadx.json 2> out/rea/doctor-jadx.stderr.txt
+          echo "doctor exit code: $?" | tee out/rea/doctor-jadx.exit.txt
+          echo "--- doctor-jadx.json ---"
+          cat out/rea/doctor-jadx.json
+          echo "--- doctor stderr ---"
+          cat out/rea/doctor-jadx.stderr.txt
+          rea doctor --provider jadx > out/rea/doctor-jadx.txt 2>&1
+          echo "doctor (text) exit code: $?" >> out/rea/doctor-jadx.exit.txt
+          exit 0
+
+      # Fails loudly (nonzero + ::error::) if no JAR URL can be extracted
+      # from doctor output or the digest mismatches. continue-on-error:
+      # an REA-leg failure must not kill the JADX + census leg; the final
+      # summary reports it. On success this exports REA_JADX_MCP_JAR via
+      # $GITHUB_ENV for all later steps.
+      - name: Bootstrap jadx-headless-mcp JAR from doctor output
+        id: bootstrap
+        continue-on-error: true
+        env:
+          INPUT_JADX_MCP_URL: ${{ inputs.jadx_mcp_url }}
+          INPUT_JADX_MCP_SHA256: ${{ inputs.jadx_mcp_sha256 }}
+        run: |
+          python3 re/bootstrap_jadx.py \
+            --doctor out/rea/doctor-jadx.json \
+            --dest tools/jadx-headless-mcp.jar \
+            --url "${INPUT_JADX_MCP_URL}" \
+            --sha256 "${INPUT_JADX_MCP_SHA256}" \
+            --report out/rea/bootstrap.json
+
+      - name: Doctor again (with JAR, if bootstrapped)
+        if: steps.bootstrap.outcome == 'success'
+        run: |
+          set +e
+          echo "REA_JADX_MCP_JAR=${REA_JADX_MCP_JAR}"
+          echo "JAVA_HOME=${JAVA_HOME}"
+          rea doctor --provider jadx --json > out/rea/doctor-jadx-after.json 2>&1
+          echo "doctor-after exit code: $?"
+          cat out/rea/doctor-jadx-after.json
+          exit 0
+
+      # Hard gate: wrong bytes = wrong target. Fail the job loudly.
+      - name: Download APK and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "${APK_PATH}" "${APK_URL}"
+          actual_size="$(stat -c%s "${APK_PATH}")"
+          actual_sha="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          echo "size:   ${actual_size} (expected ${APK_EXPECTED_SIZE})"
+          echo "sha256: ${actual_sha} (expected ${APK_EXPECTED_SHA256})"
+          if [ "${actual_size}" != "${APK_EXPECTED_SIZE}" ]; then
+            echo "::error::APK size mismatch: got ${actual_size}, expected ${APK_EXPECTED_SIZE}"
+            exit 1
+          fi
+          if [ "${actual_sha}" != "${APK_EXPECTED_SHA256}" ]; then
+            echo "::error::APK SHA-256 mismatch: got ${actual_sha}, expected ${APK_EXPECTED_SHA256}"
+            exit 1
+          fi
+          echo "APK identity verified: v7.5(54), package app.cricfy.tv (expected)"
+
+      # Resilient REA evidence: CLI help probes + advertised-only CLI tool
+      # tries + MCP stdio discovery/calls. Always exits 0; outcome is in
+      # out/rea/rea-status.json. All evidence is redacted before writing.
+      - name: REA evidence (CLI probes + MCP Android tools)
+        id: rea
+        continue-on-error: true
+        run: |
+          python3 re/rea_mcp.py \
+            --apk "${APK_PATH}" \
+            --out-dir out/rea \
+            --package-query app.cricfy
+          echo "--- rea-status.json ---"
+          cat out/rea/rea-status.json
+
+      # Direct JADX (skylot) decompile of the whole APK, resources
+      # included so AndroidManifest.xml is decoded. JADX commonly exits
+      # nonzero on partial decompile errors while still producing usable
+      # output, so record the exit code and let census judge the tree.
+      - name: Download JADX (skylot, latest release)
+        id: jadx-download
+        run: |
+          set -euo pipefail
+          curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest \
+            -o work/jadx-release.json
+          jadx_url="$(python3 - <<'PY'
+          import json
+          with open("work/jadx-release.json", encoding="utf-8") as fh:
+              release = json.load(fh)
+          print("jadx release:", release.get("tag_name"), file=__import__("sys").stderr)
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              if name.startswith("jadx-") and name.endswith(".zip") and "gui" not in name:
+                  print(asset["browser_download_url"])
+                  break
+          else:
+              raise SystemExit("no jadx-*.zip asset in latest skylot/jadx release")
+          PY
+          )"
+          echo "JADX asset: ${jadx_url}"
+          curl -fL --retry 3 --retry-delay 5 -o work/jadx.zip "${jadx_url}"
+          mkdir -p tools/jadx
+          unzip -q work/jadx.zip -d tools/jadx
+          chmod +x tools/jadx/bin/jadx || true
+          tools/jadx/bin/jadx --version || true
+
+      - name: JADX decompile (whole APK, --show-bad-code, resources)
+        id: jadx
+        continue-on-error: true
+        run: |
+          set +e
+          tools/jadx/bin/jadx \
+            --show-bad-code \
+            --output-dir out/jadx \
+            "${APK_PATH}" > out/rea/jadx.log 2>&1
+          code=$?
+          echo "jadx exit code: ${code}" | tee out/rea/jadx.exit.txt
+          tail -n 50 out/rea/jadx.log || true
+          echo "sources: $(find out/jadx/sources -name '*.java' 2>/dev/null | wc -l) java files"
+          ls -la out/jadx/resources/AndroidManifest.xml || echo "decoded manifest MISSING"
+          exit 0
+
+      # Census must produce out/census.json + out/census.md or the job
+      # fails (this step, plus the explicit gate below).
+      - name: Census (zip, manifest, packages, hosts, SDKs, signing)
+        id: census
+        run: |
+          set -euo pipefail
+          python3 re/census.py \
+            --apk "${APK_PATH}" \
+            --jadx-dir out/jadx \
+            --out-dir out
+          test -s out/census.json
+          test -s out/census.md
+          head -n 120 out/census.md
+
+      - name: Step summary (REA verdict + census headline)
+        if: always()
+        env:
+          BOOTSTRAP_OUTCOME: ${{ steps.bootstrap.outcome }}
+          REA_OUTCOME: ${{ steps.rea.outcome }}
+          JADX_OUTCOME: ${{ steps.jadx.outcome }}
+          CENSUS_OUTCOME: ${{ steps.census.outcome }}
+        run: |
+          {
+            echo "## Cricfy TV APK RE"
+            echo ""
+            echo "| leg | outcome |"
+            echo "|---|---|"
+            echo "| jadx-headless-mcp bootstrap | ${BOOTSTRAP_OUTCOME} |"
+            echo "| REA evidence step | ${REA_OUTCOME} |"
+            echo "| JADX decompile step | ${JADX_OUTCOME} |"
+            echo "| census step | ${CENSUS_OUTCOME} |"
+            echo ""
+            if [ -f out/rea/rea-status.json ]; then
+              echo "### REA"
+              echo ""
+              echo "- rea_ok: \`$(jq -r '.rea_ok' out/rea/rea-status.json)\`"
+              echo "- MCP entrypoint that answered: \`$(jq -c '.mcp_worked' out/rea/rea-status.json)\`"
+              echo "- CLI subcommands advertised: \`$(jq -c '.cli_advertised' out/rea/rea-status.json)\`"
+              echo "- REA_JADX_MCP_JAR was set: \`$(jq -r '.rea_jadx_mcp_jar_set' out/rea/rea-status.json)\`"
+              echo "- error: \`$(jq -r '.error // "none"' out/rea/rea-status.json)\`"
+              echo ""
+              echo "MCP calls:"
+              echo ""
+              jq -r '.mcp_attempts[] | select(.calls) | .calls | to_entries[] | "- \(.key): attempted=\(.value.attempted) ok=\(.value.ok // "n/a") \(.value.reason // .value.error // "")"' out/rea/rea-status.json || true
+              echo ""
+            else
+              echo "### REA"
+              echo ""
+              echo "- rea-status.json MISSING (REA leg did not run or died early)"
+              echo ""
+            fi
+            if [ -f out/census.json ]; then
+              echo "### Census headline"
+              echo ""
+              echo "- package: \`$(jq -r '.manifest.package // "unknown"' out/census.json)\` version \`$(jq -r '.manifest.version_name // "?"' out/census.json)\` (\`$(jq -r '.manifest.version_code // "?"' out/census.json)\`)"
+              echo "- dex files: \`$(jq -r '.zip_inventory.dex | length' out/census.json)\`, native ABIs: \`$(jq -c '.zip_inventory.native_by_abi | keys' out/census.json)\`"
+              echo "- java classes: \`$(jq -r '.sources.total_java_classes' out/census.json)\`, app.cricfy classes: \`$(jq -r '.sources.app_class_count' out/census.json)\`"
+              echo "- permissions: \`$(jq -r '.manifest.permissions | length' out/census.json)\`, components: \`$(jq -c '.manifest.component_counts' out/census.json)\`"
+              echo "- hosts (shapes only): \`$(jq -r '.sources.hosts | length' out/census.json)\` from sources, \`$(jq -r '.binary_strings.hosts | length' out/census.json)\` from binary strings"
+              echo "- SDKs: \`$(jq -c '.sources.sdk_fingerprints | keys' out/census.json)\`"
+              echo "- manifest error: \`$(jq -r '.manifest.error // "none"' out/census.json)\`"
+            else
+              echo "### Census headline"
+              echo ""
+              echo "- census.json MISSING"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # Lean artifact ONLY: census + REA evidence + redacted manifest +
+      # redacted app.cricfy subset. Never the wholesale decompiled tree,
+      # never the APK.
+      - name: Upload RE artifact (lean, redacted)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cricfy-re-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/census.json
+            out/census.md
+            out/manifest-redacted.xml
+            out/rea/**
+            out/app-src-redacted/**
+
+      - name: Final gate (census must exist)
+        if: always()
+        run: |
+          if [ ! -s out/census.json ] || [ ! -s out/census.md ]; then
+            echo "::error::census missing (out/census.json / out/census.md); RE job failed"
+            exit 1
+          fi
+          echo "census present; REA verdict is in the step summary / out/rea/rea-status.json"

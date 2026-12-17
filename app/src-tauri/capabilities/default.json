@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Default capability for the main window. Custom app commands need no permission entries; only core defaults are granted.","identifier":"default","permissions":["core:default"],"windows":["main"]}

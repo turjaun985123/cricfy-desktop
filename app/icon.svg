@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b3d2e"/>
+      <stop offset="1" stop-color="#04150f"/>
+    </linearGradient>
+    <radialGradient id="ball" cx="0.35" cy="0.3" r="0.9">
+      <stop offset="0" stop-color="#ff7a6b"/>
+      <stop offset="0.55" stop-color="#d92c1e"/>
+      <stop offset="1" stop-color="#8f130b"/>
+    </radialGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="210" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="210" fill="none" stroke="#1fd68a" stroke-opacity="0.35" stroke-width="10"/>
+  <!-- pitch strip -->
+  <rect x="392" y="120" width="240" height="784" rx="28" fill="#e8d9a8" opacity="0.14"/>
+  <line x1="392" y1="240" x2="632" y2="240" stroke="#ffffff" stroke-opacity="0.35" stroke-width="10"/>
+  <line x1="392" y1="784" x2="632" y2="784" stroke="#ffffff" stroke-opacity="0.35" stroke-width="10"/>
+  <!-- cricket ball -->
+  <circle cx="512" cy="512" r="272" fill="url(#ball)"/>
+  <path d="M 352 300 A 300 300 0 0 1 352 724" fill="none" stroke="#ffffff" stroke-width="16" stroke-dasharray="34 26" stroke-linecap="round"/>
+  <path d="M 672 300 A 300 300 0 0 0 672 724" fill="none" stroke="#ffffff" stroke-width="16" stroke-dasharray="34 26" stroke-linecap="round"/>
+  <ellipse cx="415" cy="385" rx="95" ry="58" fill="#ffffff" opacity="0.28" transform="rotate(-28 415 385)"/>
+</svg>
