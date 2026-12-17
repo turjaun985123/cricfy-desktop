@@ -24,6 +24,9 @@ pub struct Match {
     pub home_short: String,
     pub away_short: String,
     pub status: MatchStatus,
+    /// Day relative to today: 0 = today, 1 = tomorrow, -1 = yesterday.
+    /// Drives the Today / Tomorrow / Recent event filters.
+    pub day_offset: i32,
     /// Human label such as "Today 19:30" or "Tomorrow 15:00".
     pub start_label: String,
     /// Live clock label such as "63'" or "18.2 overs"; empty when not live.
@@ -75,6 +78,9 @@ pub struct Settings {
     pub refresh_seconds: u32,
     /// Channel category selected when the app opens ("All" for everything).
     pub default_category: String,
+    /// Cap on automatic playback quality, as a rendition height in pixels.
+    /// 0 = no cap (auto); otherwise one of 360 / 480 / 720 / 1080.
+    pub max_height: u32,
 }
 
 impl Default for Settings {
@@ -85,6 +91,7 @@ impl Default for Settings {
             compact_cards: false,
             refresh_seconds: 30,
             default_category: "All".to_string(),
+            max_height: 0,
         }
     }
 }
@@ -95,6 +102,9 @@ impl Settings {
         self.refresh_seconds = self.refresh_seconds.clamp(10, 300);
         if self.default_category.trim().is_empty() {
             self.default_category = "All".to_string();
+        }
+        if !matches!(self.max_height, 0 | 360 | 480 | 720 | 1080) {
+            self.max_height = 0;
         }
         self
     }
@@ -115,6 +125,7 @@ mod tests {
             home_short: "IND".to_string(),
             away_short: "AUS".to_string(),
             status: MatchStatus::Live,
+            day_offset: 0,
             start_label: "Today 19:30".to_string(),
             clock_label: "18.2 overs".to_string(),
             home_score: "186/4".to_string(),
@@ -127,6 +138,7 @@ mod tests {
         assert_eq!(json["homeTeam"], "India");
         assert_eq!(json["clockLabel"], "18.2 overs");
         assert_eq!(json["status"], "live");
+        assert_eq!(json["dayOffset"], 0);
         assert_eq!(json["sample"], true);
     }
 
@@ -136,6 +148,36 @@ mod tests {
         assert!(settings.autoplay);
         assert_eq!(settings.refresh_seconds, 30);
         assert_eq!(settings.default_category, "All");
+        assert_eq!(settings.max_height, 0);
+    }
+
+    #[test]
+    fn settings_without_max_height_still_load() {
+        // Settings JSON written before maxHeight existed must keep loading.
+        let json = r#"{"autoplay":false,"startMuted":true,"compactCards":true,
+            "refreshSeconds":60,"defaultCategory":"Sports"}"#;
+        let settings: Settings = serde_json::from_str(json).expect("old settings load");
+        assert!(!settings.autoplay);
+        assert_eq!(settings.refresh_seconds, 60);
+        assert_eq!(settings.max_height, 0);
+    }
+
+    #[test]
+    fn settings_sanitized_restricts_max_height() {
+        for allowed in [0, 360, 480, 720, 1080] {
+            let settings = Settings {
+                max_height: allowed,
+                ..Settings::default()
+            }
+            .sanitized();
+            assert_eq!(settings.max_height, allowed);
+        }
+        let settings = Settings {
+            max_height: 999,
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.max_height, 0);
     }
 
     #[test]

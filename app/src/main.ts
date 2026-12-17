@@ -25,6 +25,8 @@ interface Match {
   homeShort: string;
   awayShort: string;
   status: "live" | "upcoming" | "finished";
+  /** Day relative to today: 0 = today, 1 = tomorrow, -1 = yesterday. */
+  dayOffset: number;
   startLabel: string;
   clockLabel: string;
   homeScore: string;
@@ -55,6 +57,8 @@ interface Settings {
   compactCards: boolean;
   refreshSeconds: number;
   defaultCategory: string;
+  /** Cap on automatic playback quality (rendition height); 0 = no cap. */
+  maxHeight: number;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -63,11 +67,22 @@ const DEFAULT_SETTINGS: Settings = {
   compactCards: false,
   refreshSeconds: 30,
   defaultCategory: "All",
+  maxHeight: 0,
 };
+
+const ALLOWED_MAX_HEIGHTS = [0, 360, 480, 720, 1080];
 
 /* ------------------------------------------------------------------ */
 /* State                                                               */
 /* ------------------------------------------------------------------ */
+
+type FixtureFilter =
+  | "all"
+  | "live"
+  | "today"
+  | "tomorrow"
+  | "upcoming"
+  | "recent";
 
 interface AppState {
   view: View;
@@ -77,11 +92,16 @@ interface AppState {
   favourites: Favourites;
   settings: Settings;
   selectedCategory: string;
-  fixtureFilter: "all" | "live" | "upcoming" | "finished";
+  fixtureFilter: FixtureFilter;
   searchQuery: string;
   playerChannelId: string | null;
+  /** Channel ids offered as "Link 1..N" sources for the open player. */
+  playerSources: string[];
+  playerSourceIndex: number;
+  playerFailoverNote: string | null;
   importMessage: { kind: "ok" | "error"; text: string } | null;
   directMessage: { kind: "ok" | "error"; text: string } | null;
+  xtreamMessage: { kind: "ok" | "error"; text: string } | null;
   lastPlaylistUrl: string;
 }
 
@@ -96,8 +116,12 @@ const state: AppState = {
   fixtureFilter: "all",
   searchQuery: "",
   playerChannelId: null,
+  playerSources: [],
+  playerSourceIndex: 0,
+  playerFailoverNote: null,
   importMessage: null,
   directMessage: null,
+  xtreamMessage: null,
   lastPlaylistUrl: "",
 };
 
@@ -106,6 +130,8 @@ let refreshTimer: number | undefined;
 let toastTimer: number | undefined;
 let pendingConfirm: string | null = null;
 let playerError: string | null = null;
+/** Source indexes already tried since the last manual source pick. */
+let failoverTried = new Set<number>();
 
 /* ------------------------------------------------------------------ */
 /* Browser-preview fallback data                                       */
@@ -181,12 +207,13 @@ const FALLBACK_MATCHES: Match[] = [
     homeShort: "IND",
     awayShort: "AUS",
     status: "live",
+    dayOffset: 0,
     startLabel: "Today 19:00",
     clockLabel: "16.2 overs",
     homeScore: "164/4",
     awayScore: "Yet to bat",
     venue: "Sample Stadium, Mumbai",
-    channelIds: ["demo-apple-bipbop"],
+    channelIds: ["demo-apple-bipbop", "demo-mux-bunny"],
     sample: true,
   },
   {
@@ -198,12 +225,13 @@ const FALLBACK_MATCHES: Match[] = [
     homeShort: "ENG",
     awayShort: "BRA",
     status: "live",
+    dayOffset: 0,
     startLabel: "Today 20:45",
     clockLabel: "63'",
     homeScore: "2",
     awayScore: "1",
     venue: "Sample Arena, London",
-    channelIds: ["demo-akamai-live"],
+    channelIds: ["demo-akamai-live", "demo-mux-live"],
     sample: true,
   },
   {
@@ -215,12 +243,31 @@ const FALLBACK_MATCHES: Match[] = [
     homeShort: "MUM",
     awayShort: "CHE",
     status: "upcoming",
+    dayOffset: 0,
     startLabel: "Today 19:30",
     clockLabel: "",
     homeScore: "-",
     awayScore: "-",
     venue: "Sample Stadium, Mumbai",
     channelIds: ["demo-apple-bipbop"],
+    sample: true,
+  },
+  {
+    id: "sample-cricket-pak-nzl",
+    sport: "Cricket",
+    league: "ODI Series (sample)",
+    homeTeam: "Pakistan",
+    awayTeam: "New Zealand",
+    homeShort: "PAK",
+    awayShort: "NZL",
+    status: "upcoming",
+    dayOffset: 1,
+    startLabel: "Tomorrow 14:00",
+    clockLabel: "",
+    homeScore: "-",
+    awayScore: "-",
+    venue: "Sample Stadium, Lahore",
+    channelIds: ["demo-mux-bunny"],
     sample: true,
   },
   {
@@ -232,6 +279,7 @@ const FALLBACK_MATCHES: Match[] = [
     homeShort: "ARS",
     awayShort: "MCI",
     status: "finished",
+    dayOffset: -1,
     startLabel: "Yesterday 21:00",
     clockLabel: "Full time",
     homeScore: "1",
@@ -422,6 +470,23 @@ function categories(): string[] {
 
 function liveMatches(): Match[] {
   return state.matches.filter((match) => match.status === "live");
+}
+
+function matchesFixtureFilter(match: Match, filter: FixtureFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "live":
+      return match.status === "live";
+    case "today":
+      return match.dayOffset === 0;
+    case "tomorrow":
+      return match.dayOffset === 1;
+    case "upcoming":
+      return match.status === "upcoming";
+    case "recent":
+      return match.status === "finished";
+  }
 }
 
 function isFavChannel(id: string): boolean {
@@ -709,28 +774,28 @@ function liveView(): string {
 }
 
 function fixturesView(): string {
-  const filters: { key: AppState["fixtureFilter"]; label: string }[] = [
+  const filters: { key: FixtureFilter; label: string }[] = [
     { key: "all", label: "All" },
     { key: "live", label: "Live" },
+    { key: "today", label: "Today" },
+    { key: "tomorrow", label: "Tomorrow" },
     { key: "upcoming", label: "Upcoming" },
-    { key: "finished", label: "Finished" },
+    { key: "recent", label: "Recent" },
   ];
-  const filtered =
-    state.fixtureFilter === "all"
-      ? state.matches
-      : state.matches.filter((m) => m.status === state.fixtureFilter);
+  const filtered = state.matches.filter((m) =>
+    matchesFixtureFilter(m, state.fixtureFilter),
+  );
   const chips = filters
     .map((filter) => {
-      const count =
-        filter.key === "all"
-          ? state.matches.length
-          : state.matches.filter((m) => m.status === filter.key).length;
+      const count = state.matches.filter((m) =>
+        matchesFixtureFilter(m, filter.key),
+      ).length;
       const active = state.fixtureFilter === filter.key ? " active" : "";
       return `<button class="chip${active}" data-action="fixture-filter" data-filter="${filter.key}">${filter.label} (${count})</button>`;
     })
     .join("");
   return `
-    <div class="eyebrow">Sample dataset</div>
+    <div class="eyebrow">Events · Sample dataset</div>
     <div class="chip-row">${chips}</div>
     ${
       filtered.length > 0
@@ -763,6 +828,9 @@ function channelsView(): string {
   const directMsg = state.directMessage
     ? `<div class="form-msg ${state.directMessage.kind}" id="direct-msg">${esc(state.directMessage.text)}</div>`
     : `<div class="form-msg" id="direct-msg"></div>`;
+  const xtreamMsg = state.xtreamMessage
+    ? `<div class="form-msg ${state.xtreamMessage.kind}" id="xtream-msg">${esc(state.xtreamMessage.text)}</div>`
+    : `<div class="form-msg" id="xtream-msg"></div>`;
 
   return `
     <div class="eyebrow">Browse</div>
@@ -815,6 +883,36 @@ function channelsView(): string {
           </div>
           ${directMsg}
           <button class="btn primary" type="submit">${icon("plus")} Add channel</button>
+        </form>
+      </section>
+      <section class="panel">
+        <h3>Xtream Codes login</h3>
+        <p class="hint">
+          Sign in to <em>your own</em> Xtream Codes provider to import its
+          playlist. Your credentials are sent only to the server you enter
+          below, for that one request — the login itself is never stored by
+          CricDesk. Imported channels are saved locally like any playlist;
+          note that some providers embed your username and password in the
+          stream URLs themselves.
+        </p>
+        <form class="form-grid" id="xtream-form">
+          <div class="field">
+            <label for="xtream-server">Server URL</label>
+            <input id="xtream-server" name="server" type="url" required
+              placeholder="http://example.com:8080" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="xtream-username">Username</label>
+            <input id="xtream-username" name="username" type="text" required
+              placeholder="Your provider username" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="xtream-password">Password</label>
+            <input id="xtream-password" name="password" type="password" required
+              placeholder="Your provider password" autocomplete="off" />
+          </div>
+          ${xtreamMsg}
+          <button class="btn primary" type="submit" id="xtream-submit">${icon("plus")} Import from Xtream</button>
         </form>
       </section>
     </div>
@@ -928,6 +1026,11 @@ function settingsView(): string {
       return `<option value="${seconds}" ${selected}>Every ${seconds}s</option>`;
     })
     .join("");
+  const maxHeightOptions = ALLOWED_MAX_HEIGHTS.map((height) => {
+    const selected = state.settings.maxHeight === height ? "selected" : "";
+    const label = height === 0 ? "Auto (no cap)" : `${height}p max`;
+    return `<option value="${height}" ${selected}>${label}</option>`;
+  }).join("");
 
   return `
     <div class="two-col" style="margin-top:0">
@@ -936,6 +1039,13 @@ function settingsView(): string {
         <div class="settings-list">
           ${settingSwitch("autoplay", "Autoplay streams", "Start playing as soon as a channel opens.")}
           ${settingSwitch("startMuted", "Start muted", "Begin playback muted; unmute in the player. Helps autoplay succeed.")}
+          <div class="setting-row">
+            <div class="setting-text">
+              <div class="title">Maximum quality</div>
+              <div class="desc">Caps automatic quality at this rendition height — handy on weak connections. Picking a quality manually in the player still overrides it.</div>
+            </div>
+            <select data-setting-select="maxHeight" aria-label="Maximum playback quality">${maxHeightOptions}</select>
+          </div>
         </div>
       </section>
       <section class="panel">
@@ -997,13 +1107,25 @@ function playerView(): string {
     );
   }
   const related = allChannels()
-    .filter((c) => c.id !== channel.id)
-    .sort((a, b) => {
-      const aSame = a.category === channel.category ? 0 : 1;
-      const bSame = b.category === channel.category ? 0 : 1;
-      return aSame - bSame;
-    })
+    .filter((c) => c.id !== channel.id && c.category === channel.category)
     .slice(0, 4);
+  const sourceChips =
+    state.playerSources.length > 1
+      ? `<div class="chip-row player-sources">
+           <span class="hint">Sources:</span>
+           ${state.playerSources
+             .map((sourceId, index) => {
+               const source = channelById(sourceId);
+               const active = index === state.playerSourceIndex ? " active" : "";
+               const title = source ? ` title="${esc(source.name)}"` : "";
+               return `<button class="chip${active}" data-action="player-source" data-index="${index}"${title}>Link ${index + 1}</button>`;
+             })
+             .join("")}
+         </div>`
+      : "";
+  const failoverNote = state.playerFailoverNote
+    ? `<p class="form-msg ok">${esc(state.playerFailoverNote)}</p>`
+    : "";
   const sourceNote =
     channel.source === "demo"
       ? "This is a public demo/test stream published for player testing."
@@ -1035,6 +1157,8 @@ function playerView(): string {
       <span class="spacer"></span>
       <button class="btn" data-action="player-fullscreen">${icon("maximize")} Fullscreen</button>
     </div>
+    ${sourceChips}
+    ${failoverNote}
     <p class="now-playing">
       ${esc(channel.description)}<br />
       Source: ${esc(streamHost(channel.streamUrl))} · ${esc(sourceNote)}
@@ -1043,7 +1167,7 @@ function playerView(): string {
     </p>
     ${
       related.length > 0
-        ? `<section class="section">${sectionHead("More channels")}<div class="channel-grid">${related.map(channelCard).join("")}</div></section>`
+        ? `<section class="section">${sectionHead("Related channels", `More in ${channel.category}`)}<div class="channel-grid">${related.map(channelCard).join("")}</div></section>`
         : ""
     }`;
 }
@@ -1129,13 +1253,66 @@ function setView(view: View): void {
   viewEl.scrollTop = 0;
 }
 
-function openPlayer(channelId: string): void {
+function openPlayer(channelId: string, sources: string[] = [channelId]): void {
+  const validSources = sources.filter((id) => channelById(id) !== undefined);
+  state.playerSources = validSources.includes(channelId)
+    ? validSources
+    : [channelId];
+  state.playerSourceIndex = state.playerSources.indexOf(channelId);
   state.playerChannelId = channelId;
+  state.playerFailoverNote = null;
+  failoverTried = new Set([state.playerSourceIndex]);
   playerError = null;
   state.view = "player";
   pendingConfirm = null;
   render();
   viewEl.scrollTop = 0;
+}
+
+function switchPlayerSource(index: number, note: string | null): void {
+  const channelId = state.playerSources[index];
+  if (!channelId || !channelById(channelId)) {
+    toast("That source is no longer available.");
+    return;
+  }
+  state.playerSourceIndex = index;
+  state.playerChannelId = channelId;
+  state.playerFailoverNote = note;
+  playerError = null;
+  const scrollTop = viewEl.scrollTop;
+  render();
+  viewEl.scrollTop = scrollTop;
+}
+
+/**
+ * After a fatal playback error, move to the next untried "Link N" source.
+ * Each source is tried at most once until the user picks one manually.
+ * Returns false when there is nothing left to fail over to.
+ */
+function tryPlayerFailover(): boolean {
+  const total = state.playerSources.length;
+  if (total < 2) return false;
+  for (let step = 1; step <= total; step += 1) {
+    const index = (state.playerSourceIndex + step) % total;
+    if (failoverTried.has(index)) continue;
+    const channelId = state.playerSources[index];
+    if (!channelId || !channelById(channelId)) continue;
+    failoverTried.add(index);
+    const fromIndex = state.playerSourceIndex;
+    const note =
+      `Link ${fromIndex + 1} failed, so playback switched ` +
+      `to Link ${index + 1} automatically.`;
+    toast(note);
+    // Defer out of the hls.js error callback: switching destroys the
+    // current Hls instance, which should not happen mid-callback.
+    window.setTimeout(() => {
+      if (state.view === "player" && state.playerSourceIndex === fromIndex) {
+        switchPlayerSource(index, note);
+      }
+    }, 0);
+    return true;
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1225,6 +1402,36 @@ function populateQualityLevels(): void {
   select.disabled = false;
 }
 
+/**
+ * Apply the Settings quality cap to hls.js automatic level selection:
+ * cap at the highest rendition no taller than maxHeight (or the lowest
+ * rendition when every rendition is taller than the cap).
+ */
+function applyQualityCap(): void {
+  if (!hls) return;
+  const maxHeight = state.settings.maxHeight;
+  if (maxHeight <= 0) {
+    hls.autoLevelCapping = -1;
+    return;
+  }
+  let cap = -1;
+  let capHeight = 0;
+  let lowest = -1;
+  let lowestHeight = Number.POSITIVE_INFINITY;
+  hls.levels.forEach((level, index) => {
+    if (!level.height) return;
+    if (level.height <= maxHeight && level.height > capHeight) {
+      cap = index;
+      capHeight = level.height;
+    }
+    if (level.height < lowestHeight) {
+      lowest = index;
+      lowestHeight = level.height;
+    }
+  });
+  hls.autoLevelCapping = cap >= 0 ? cap : lowest;
+}
+
 function setupPlayer(): void {
   const channel = state.playerChannelId
     ? channelById(state.playerChannelId)
@@ -1275,7 +1482,11 @@ function setupPlayer(): void {
     hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       populateQualityLevels();
+      applyQualityCap();
       maybePlay();
+    });
+    hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+      applyQualityCap();
     });
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (!data.fatal || !hls) return;
@@ -1289,10 +1500,14 @@ function setupPlayer(): void {
         hls.recoverMediaError();
         return;
       }
+      if (tryPlayerFailover()) return;
       showPlayerError(
         "The stream host could not be reached, or it blocks playback from " +
           "apps like this one (CORS / hotlink protection). Demo streams and " +
-          "playlists you control should play fine.",
+          "playlists you control should play fine." +
+          (state.playerSources.length > 1
+            ? ` All ${state.playerSources.length} links were tried.`
+            : ""),
       );
     });
   } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -1301,7 +1516,11 @@ function setupPlayer(): void {
     video.addEventListener("loadedmetadata", maybePlay, { once: true });
     video.addEventListener(
       "error",
-      () => showPlayerError("The native player could not load this stream."),
+      () => {
+        if (!tryPlayerFailover()) {
+          showPlayerError("The native player could not load this stream.");
+        }
+      },
       { once: true },
     );
   } else {
@@ -1394,6 +1613,25 @@ function setFormMessage(id: string, kind: "ok" | "error", text: string): void {
   el.textContent = text;
 }
 
+async function mergeImportedChannels(
+  imported: Channel[],
+): Promise<{ fresh: number; skipped: number }> {
+  const existingUrls = new Set(allChannels().map((c) => c.streamUrl));
+  const fresh = imported.filter((c) => !existingUrls.has(c.streamUrl));
+  const skipped = imported.length - fresh.length;
+  state.userChannels = [...fresh, ...state.userChannels];
+  await saveUserChannels();
+  state.selectedCategory = "All";
+  return { fresh: fresh.length, skipped };
+}
+
+function importedMessage(fresh: number, skipped: number): string {
+  return (
+    `Imported ${fresh} channel(s)` +
+    (skipped > 0 ? `, skipped ${skipped} duplicate(s).` : ".")
+  );
+}
+
 async function importPlaylist(url: string): Promise<void> {
   state.lastPlaylistUrl = url;
   if (!isTauri()) {
@@ -1408,20 +1646,39 @@ async function importPlaylist(url: string): Promise<void> {
   } catch (error) {
     throw new Error(typeof error === "string" ? error : "Playlist import failed.");
   }
-  const existingUrls = new Set(allChannels().map((c) => c.streamUrl));
-  const fresh = imported.filter((c) => !existingUrls.has(c.streamUrl));
-  const skipped = imported.length - fresh.length;
-  state.userChannels = [...fresh, ...state.userChannels];
-  await saveUserChannels();
-  state.selectedCategory = "All";
-  state.importMessage = {
-    kind: "ok",
-    text:
-      `Imported ${fresh.length} channel(s)` +
-      (skipped > 0 ? `, skipped ${skipped} duplicate(s).` : "."),
-  };
+  const { fresh, skipped } = await mergeImportedChannels(imported);
+  state.importMessage = { kind: "ok", text: importedMessage(fresh, skipped) };
   render();
-  toast(`Imported ${fresh.length} channel(s).`);
+  toast(`Imported ${fresh} channel(s).`);
+}
+
+async function importXtream(
+  server: string,
+  username: string,
+  password: string,
+): Promise<void> {
+  if (!isTauri()) {
+    throw new Error(
+      "Xtream login runs in the desktop app (browsers block cross-origin " +
+        "playlist downloads). In this preview, add a single stream instead.",
+    );
+  }
+  let imported: Channel[];
+  try {
+    // The password goes to the Rust command for this one request only; it
+    // is never kept in state or persisted.
+    imported = await invoke<Channel[]>("fetch_xtream_playlist", {
+      server,
+      username,
+      password,
+    });
+  } catch (error) {
+    throw new Error(typeof error === "string" ? error : "Xtream import failed.");
+  }
+  const { fresh, skipped } = await mergeImportedChannels(imported);
+  state.xtreamMessage = { kind: "ok", text: importedMessage(fresh, skipped) };
+  render();
+  toast(`Imported ${fresh} channel(s).`);
 }
 
 async function addDirectChannel(
@@ -1480,9 +1737,18 @@ document.addEventListener("click", (event) => {
     case "watch-match": {
       const match = matchById(id);
       const channelId = match?.channelIds[0];
-      if (channelId) {
-        openPlayer(channelId);
+      if (match && channelId) {
+        openPlayer(channelId, match.channelIds);
         toast("Playing a legal demo test stream (sample match).");
+      }
+      break;
+    }
+    case "player-source": {
+      const index = Number(target.dataset.index ?? "-1");
+      if (index >= 0 && index !== state.playerSourceIndex) {
+        // A manual pick resets automatic failover for the other links.
+        failoverTried = new Set([index]);
+        switchPlayerSource(index, null);
       }
       break;
     }
@@ -1501,7 +1767,7 @@ document.addEventListener("click", (event) => {
       break;
     case "fixture-filter":
       state.fixtureFilter =
-        (target.dataset.filter as AppState["fixtureFilter"]) ?? "all";
+        (target.dataset.filter as FixtureFilter | undefined) ?? "all";
       renderView(true);
       break;
     case "search-suggestion": {
@@ -1574,7 +1840,9 @@ document.addEventListener("click", (event) => {
     }
     case "player-retry":
       playerError = null;
-      setupPlayer();
+      failoverTried = new Set([state.playerSourceIndex]);
+      state.playerFailoverNote = null;
+      render();
       break;
     default:
       break;
@@ -1606,6 +1874,7 @@ document.addEventListener("change", (event) => {
   const selectKey = target.dataset.settingSelect as
     | "defaultCategory"
     | "refreshSeconds"
+    | "maxHeight"
     | undefined;
   if (selectKey === "defaultCategory") {
     state.settings.defaultCategory = (target as HTMLSelectElement).value;
@@ -1613,6 +1882,10 @@ document.addEventListener("change", (event) => {
   } else if (selectKey === "refreshSeconds") {
     state.settings.refreshSeconds = Number((target as HTMLSelectElement).value);
     startRefreshTimer();
+    void saveSettings().then(() => toast("Settings saved."));
+  } else if (selectKey === "maxHeight") {
+    const value = Number((target as HTMLSelectElement).value);
+    state.settings.maxHeight = ALLOWED_MAX_HEIGHTS.includes(value) ? value : 0;
     void saveSettings().then(() => toast("Settings saved."));
   }
 });
@@ -1663,6 +1936,46 @@ document.addEventListener("submit", (event) => {
     addDirectChannel(name, category, url).catch((error: Error) => {
       state.directMessage = { kind: "error", text: error.message };
       setFormMessage("direct-msg", "error", error.message);
+    });
+  }
+
+  if (form.id === "xtream-form") {
+    event.preventDefault();
+    const data = new FormData(form);
+    const server = String(data.get("server") ?? "").trim();
+    const username = String(data.get("username") ?? "").trim();
+    const password = String(data.get("password") ?? "");
+    if (!validHttpUrl(server)) {
+      setFormMessage(
+        "xtream-msg",
+        "error",
+        "Enter a valid server URL, for example http://example.com:8080.",
+      );
+      return;
+    }
+    if (!username || !password) {
+      setFormMessage("xtream-msg", "error", "Enter both a username and a password.");
+      return;
+    }
+    const submitBtn = document.getElementById(
+      "xtream-submit",
+    ) as HTMLButtonElement | null;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Connecting…";
+    }
+    setFormMessage("xtream-msg", "ok", "Signing in and downloading playlist…");
+    importXtream(server, username, password).catch((error: Error) => {
+      state.xtreamMessage = { kind: "error", text: error.message };
+      setFormMessage("xtream-msg", "error", error.message);
+      const passwordInput = document.getElementById(
+        "xtream-password",
+      ) as HTMLInputElement | null;
+      if (passwordInput) passwordInput.value = "";
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = `${icon("plus")} Import from Xtream`;
+      }
     });
   }
 });
@@ -1727,7 +2040,12 @@ async function init(): Promise<void> {
       invokeOr<Channel[]>("get_channels", {}, () => FALLBACK_CHANNELS),
     ]);
 
+  // Merge over defaults so settings saved by older versions (without
+  // newer fields such as maxHeight) still load.
   state.settings = { ...DEFAULT_SETTINGS, ...settings };
+  if (!ALLOWED_MAX_HEIGHTS.includes(state.settings.maxHeight)) {
+    state.settings.maxHeight = 0;
+  }
   state.favourites = favourites;
   state.userChannels = userChannels;
   state.matches = matches;

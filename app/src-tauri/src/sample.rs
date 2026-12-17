@@ -72,6 +72,7 @@ struct Template {
     home_short: &'static str,
     away_short: &'static str,
     status: MatchStatus,
+    day_offset: i32,
     start_label: &'static str,
     clock_label: &'static str,
     home_score: &'static str,
@@ -91,6 +92,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "IND",
         away_short: "AUS",
         status: MatchStatus::Live,
+        day_offset: 0,
         start_label: "Today 19:00",
         clock_label: "",
         home_score: "",
@@ -112,6 +114,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "ENG",
         away_short: "BRA",
         status: MatchStatus::Live,
+        day_offset: 0,
         start_label: "Today 20:45",
         clock_label: "",
         home_score: "",
@@ -133,6 +136,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "ALC",
         away_short: "SIN",
         status: MatchStatus::Live,
+        day_offset: 0,
         start_label: "Today 18:30",
         clock_label: "",
         home_score: "",
@@ -156,6 +160,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "MUM",
         away_short: "CHE",
         status: MatchStatus::Upcoming,
+        day_offset: 0,
         start_label: "Today 19:30",
         clock_label: "",
         home_score: "-",
@@ -173,6 +178,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "RMA",
         away_short: "BAR",
         status: MatchStatus::Upcoming,
+        day_offset: 0,
         start_label: "Today 22:00",
         clock_label: "",
         home_score: "-",
@@ -190,6 +196,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "PAK",
         away_short: "NZL",
         status: MatchStatus::Upcoming,
+        day_offset: 1,
         start_label: "Tomorrow 14:00",
         clock_label: "",
         home_score: "-",
@@ -207,6 +214,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "LAL",
         away_short: "BOS",
         status: MatchStatus::Upcoming,
+        day_offset: 1,
         start_label: "Tomorrow 06:30",
         clock_label: "",
         home_score: "-",
@@ -224,6 +232,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "IND",
         away_short: "GER",
         status: MatchStatus::Upcoming,
+        day_offset: 1,
         start_label: "Tomorrow 17:00",
         clock_label: "",
         home_score: "-",
@@ -241,6 +250,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "BAN",
         away_short: "SRL",
         status: MatchStatus::Finished,
+        day_offset: -1,
         start_label: "Yesterday 14:00",
         clock_label: "Result",
         home_score: "287/8 (50 ov)",
@@ -258,6 +268,7 @@ const TEMPLATES: &[Template] = &[
         home_short: "ARS",
         away_short: "MCI",
         status: MatchStatus::Finished,
+        day_offset: -1,
         start_label: "Yesterday 21:00",
         clock_label: "Full time",
         home_score: "1",
@@ -354,6 +365,7 @@ fn build_match(template: &Template, session_elapsed_minutes: u64) -> Match {
         home_short: template.home_short.to_string(),
         away_short: template.away_short.to_string(),
         status,
+        day_offset: template.day_offset,
         start_label: template.start_label.to_string(),
         clock_label,
         home_score,
@@ -463,6 +475,24 @@ mod tests {
         assert!(matches.iter().any(|m| m.status == MatchStatus::Live));
         assert!(matches.iter().any(|m| m.status == MatchStatus::Upcoming));
         assert!(matches.iter().any(|m| m.status == MatchStatus::Finished));
+    }
+
+    #[test]
+    fn sample_day_offsets_cover_today_tomorrow_and_recent() {
+        let matches = SampleMatchProvider.matches(0);
+        let count = |offset: i32| matches.iter().filter(|m| m.day_offset == offset).count();
+        assert_eq!(count(0), 5);
+        assert_eq!(count(1), 3);
+        assert_eq!(count(-1), 2);
+        // Recent (finished) matches are yesterday's; tomorrow's are upcoming.
+        assert!(matches
+            .iter()
+            .filter(|m| m.day_offset == -1)
+            .all(|m| m.status == MatchStatus::Finished));
+        assert!(matches
+            .iter()
+            .filter(|m| m.day_offset == 1)
+            .all(|m| m.status == MatchStatus::Upcoming));
     }
 
     #[test]

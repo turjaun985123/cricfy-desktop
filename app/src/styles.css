@@ -1073,6 +1073,11 @@ body.compact .channel-card {
   background: var(--panel-2);
 }
 
+.player-sources {
+  align-items: center;
+  margin: 14px 0 4px;
+}
+
 .now-playing {
   color: var(--muted);
   font-size: 13px;

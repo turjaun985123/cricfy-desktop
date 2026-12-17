@@ -14,9 +14,12 @@ circumvention**. Playback is limited to:
 1. **Built-in demo streams** — public HLS test streams published by Apple
    (BipBop), Mux, Akamai, Unified Streaming and Bitmovin for player testing.
    Every one is labelled “Demo” in the UI.
-2. **Streams you add yourself** — an M3U playlist URL or a direct `.m3u8`
-   URL, stored only on your device. Only add content you have the rights to
-   use.
+2. **Streams you add yourself** — an M3U playlist URL, a direct `.m3u8`
+   URL, or an Xtream Codes login to your own provider, stored only on your
+   device. Only add content you have the rights to use. Xtream credentials
+   are sent only to the server you enter, for that one import request; the
+   login itself is never stored (imported channel URLs are saved like any
+   playlist, and some providers embed credentials in those URLs).
 
 Scores and fixtures are a **built-in sample dataset**, labelled “Sample” in
 the UI. Live clocks/scores are simulated locally (they tick while the app is
@@ -26,20 +29,35 @@ open) so every screen works end to end without a backend.
 
 - **Home** — featured live match hero, stats, live now, coming up, channels.
 - **Live** — live sample matches plus demo live test streams and your channels.
-- **Fixtures** — filter by live / upcoming / finished; scores auto-refresh
+- **Fixtures (Events)** — filter by All / Live / Today / Tomorrow /
+  Upcoming / Recent, with counts on each chip; scores auto-refresh
   (interval configurable in Settings).
 - **Channels** — category browser over demo + your channels; import an M3U
-  playlist (downloaded and parsed in Rust, so browser CORS does not apply) or
-  add a single HLS stream; remove your channels any time.
+  playlist (downloaded and parsed in Rust, so browser CORS does not apply),
+  sign in to your own Xtream Codes provider, or add a single HLS stream;
+  remove your channels any time.
 - **Player** — hls.js with native-HLS fallback (macOS), quality selector from
   the stream's renditions, autoplay/mute preferences, fullscreen, error
-  recovery with retry, related channels. Switching favourites while watching
+  recovery with retry, related channels from the same category. Matches with
+  several sources show **Link 1..N** chips to switch source, and a fatal
+  playback error automatically fails over to the next link (each link tried
+  once until you pick one manually). Switching favourites while watching
   does not restart the stream.
 - **Favourites** — star matches and channels; persisted between launches.
 - **Search** — teams, leagues, sports, venues, channel names and categories
   (press `/` to jump to the search box).
-- **Settings** — autoplay, start-muted, compact cards, default channel
-  category, refresh interval, and clearing your local data.
+- **Settings** — autoplay, start-muted, maximum quality cap (auto / 360p /
+  480p / 720p / 1080p, applied to automatic rendition selection), compact
+  cards, default channel category, refresh interval, and clearing your
+  local data.
+
+This feature shape follows the reverse-engineering feature matrix in
+[`../docs/RE-REPORT.md`](../docs/RE-REPORT.md): event day filters,
+sports/categories browsing, favourites, user-supplied playlists (M3U and
+Xtream Codes), search, multi-source "Link N" playback with auto-failover, a
+quality-cap setting and related content under the player are cloned or
+adapted in legal, user-supplied form; ads, bundled accounts/endpoints,
+remote config and tracking are deliberately not cloned.
 
 Favourites, settings and your channels are stored as JSON in the OS app-data
 directory for `app.cricdesk.desktop`:
@@ -60,6 +78,13 @@ directory for `app.cricdesk.desktop`:
    are skipped, and relative stream URLs are resolved against the playlist URL.
 3. Or use **Add a single stream** for one `.m3u8` URL with your own name and
    category.
+4. Or use **Xtream Codes login**: enter your own provider's server URL
+   (for example `http://example.com:8080`), username and password. CricDesk
+   requests the standard `get.php?type=m3u_plus` playlist from that server
+   and imports it like an M3U playlist. The credentials go only to the
+   server you entered and the login is not stored; re-enter it to refresh
+   the import. Note that some providers embed the username/password in the
+   imported stream URLs themselves, which are saved with your channels.
 
 Note: importing happens in Rust, but *playback* happens in the webview, so a
 stream host that blocks cross-origin playback (CORS/hotlink protection) or
@@ -94,6 +119,7 @@ Tauri commands exposed to the frontend (`invoke` from `@tauri-apps/api/core`):
 | `get_matches`        | Sample matches with simulated live clocks/scores              |
 | `get_channels`       | Built-in demo channels                                        |
 | `fetch_playlist`     | Download + parse a user M3U URL (reqwest, rustls)             |
+| `fetch_xtream_playlist` | Xtream Codes login to the user's own provider → playlist   |
 | `load/save_favourites`   | Favourites JSON in the app-data dir                       |
 | `load/save_settings`     | Settings JSON (values clamped/sanitized in Rust)          |
 | `load/save_user_channels`| Your imported/added channels (http(s) only)               |
