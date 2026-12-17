@@ -242,8 +242,8 @@ jobs:
           emulator-boot-timeout: 600
           emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
           script: |
-            python3 re/dynamic5.py --apk work/Crikfy_V7.5.apk --out-dir out --package app.cricfy.tv --frida-server tools/frida-server || true
             python3 re/ui5.py --apk work/Crikfy_V7.5.apk --out-dir out/ui5 --package app.cricfy.tv || true
+            python3 re/dynamic5.py --apk work/Crikfy_V7.5.apk --out-dir out --package app.cricfy.tv --frida-server tools/frida-server || true
             python3 re/tv5.py --apk work/Crikfy_V7.5.apk --static-only --out-dir out/tv-static --package app.cricfy.tv || true
             python3 re/security5.py --apk work/Crikfy_V7.5.apk --jadx-dir out/no-jadx --out-dir out/security5-emu --emulator --install --package app.cricfy.tv || true
             ls -la out out/ui5 out/tv-static out/security5-emu || true

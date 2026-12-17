@@ -79,6 +79,48 @@ settings) fall back to drawer-scroll then overflow-menu routes;
 rotation uses wm user-rotation lock + settings user_rotation and
 verifies via dumpsys window orientation shape, restoring after.
 
+Fix round 2 (CI 50062546064 REGRESSED vs 50059339312: refresh/
+search/favourites/sports/categories/drawer/playlists all
+not_found, settings/rotation/playback/persistence/offline
+skipped_soft_deadline, storage still proved). Diagnosis: the
+round-1 health gate was itself the starvation source. Each gate
+ran up to 3 full dump_screen() captures, and dump_screen() on a
+degraded/launcher screen internally relaunches (up to 2), waits
+out ad/splash/loading and re-dumps (up to 6 attempts, each a
+uiautomator dump + cat + dumpsys) -- so one gate could cost
+minutes, and gates were stacked: per leg, again inside
+open_drawer/_open_overflow_menu, again after EVERY failed drawer
+strategy (_recover_home_if_needed), three times inside
+open_playlists, and open_playlists itself repeats per playlist
+branch; back_to_home() added up to 5 more recovering dumps plus
+a relaunch after almost every leg/item. On a persistently
+degraded home (e.g. app state left by a preceding Frida session)
+every gate also relaunched/refreshed/backed, so legs kept
+inheriting a just-relaunched or still-degraded screen (label
+matching not_found) while the 25-min soft deadline -- which
+applied equally to core and optional legs -- burned in recovery
+instead of exploration; by settings it was exhausted. A sparse
+but navigable home (tabs visible, <50 app nodes, e.g. empty
+catalogue) also counted unhealthy and triggered needless
+relaunch/refresh thrash. Fix: gates are now CHEAP and
+non-blocking (one raw hierarchy capture, no dump_screen recovery
+loop, no dumpsys unless the hierarchy is ambiguous; at most ONE
+recovery action -- back / refresh tap / launch -- then one
+recheck capture, freshest nodes returned, degraded state
+recorded and the leg proceeds anyway); gate launches/refreshes
+are globally capped with a cooldown and a cumulative gate-time
+budget, and gates never recover past the core deadline reserve;
+navigable (app on top + home tabs, no drawer/overlay) is healthy
+enough regardless of node count. back_to_home and drawer/
+overflow strategy recovery use the same cheap captures with
+bounded backs/launches and a per-call drawer time budget;
+dump_screen itself gets a wall budget and at most one relaunch.
+Core legs (filters, tabs, favourites, search, playlists, drawer,
+settings, event-card boundary) run FIRST under a later core
+deadline; optional legs (rotation, PiP playback, persistence,
+offline) keep an earlier start cutoff so storage forensics
+(always run) cannot be starved by either tier.
+
 Outputs: <out-dir>/ui5.json + <out-dir>/ui5.md. Stdlib only.
 """
 
@@ -148,17 +190,44 @@ TEST_STREAM_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
 LEGAL_PLAYLIST_NAME = "Legal Test"
 LEGAL_STREAM_NAME = "Legal Test Stream"
 SEARCH_QUERY = "cricket"
-SOFT_DEADLINE_S = 1500         # skip optional legs past ~25 min
+# Two-tier deadlines (fix round 2). Core legs run first and may
+# START up to the core deadline; optional legs (rotation/PiP/
+# persistence/offline) only start before the earlier optional
+# cutoff, reserving the tail for storage forensics, which always
+# runs. The old single 1500 s soft deadline applied to core legs
+# too, so gate/recovery burn starved them (CI 50062546064).
+CORE_DEADLINE_S = 2400         # core legs may start before ~40 min
+OPTIONAL_DEADLINE_S = 1800     # optional legs start before ~30 min
+SOFT_DEADLINE_S = OPTIONAL_DEADLINE_S   # legacy alias (optional tier)
 MAX_CAPTURE_ATTEMPTS = 6
+DUMP_SCREEN_BUDGET_S = 60      # wall cap for one dump_screen() call
 MAX_DRAWER_ITEMS = 20
 MAX_SETTINGS_ITEMS = 14
 MAX_STORAGE_FILES = 2000
 # Health gate: proved home was 162 nodes; launcher/degraded screens
-# were 34 nodes. A sane home needs the app on top, bottom tabs, and
-# at least this many app-package nodes (catalogue may be empty, so
-# row candidates are NOT required).
+# were 34 nodes. Navigable = app on top + home tabs + no drawer/
+# overlay; node count is recorded as quality shape only (a sparse
+# empty-catalogue home is still navigable and must not trigger
+# relaunch/refresh thrash -- fix round 2).
 HEALTH_MIN_APP_NODES = 50
-HEALTH_MAX_RECOVERY_ROUNDS = 2
+# Cheap-gate caps: at most 2 raw captures (check + post-recovery
+# recheck) and ONE recovery action per gate; launches/refreshes
+# globally capped with a cooldown; cumulative gate wall time
+# capped so gates can never consume the deadline by repetition.
+HEALTH_GATE_BUDGET_S = 60
+HEALTH_GATE_MAX_LAUNCHES = 4
+HEALTH_GATE_MAX_REFRESHES = 4
+HEALTH_GATE_TOTAL_BUDGET_S = 420
+HEALTH_RECOVERY_COOLDOWN_S = 120
+# Gate recovery only while this much core-deadline time remains
+# after it, so a gate can never eat the leg it precedes.
+HEALTH_GATE_CORE_RESERVE_S = 300
+BACK_HOME_BUDGET_S = 60
+DRAWER_BUDGET_S = 150          # per open_drawer() call, all strategies
+OVERFLOW_BUDGET_S = 90         # per _open_overflow_menu() call
+# dump_screen()/back_to_home() recovery launches share this cap
+# (explicit leg launches -- persistence/offline/exit -- do not).
+MAX_RECOVERY_LAUNCHES = 6
 MAX_PREF_KEYS_PER_FILE = 200
 MAX_DB_PULL_BYTES = 64 * 1024 * 1024
 
@@ -364,6 +433,17 @@ class Runner:
         self.last_drawer_strategy = None
         self.playlists_route = None
         self.current_screen = "start"
+        # Fix round 2 budget state: cumulative gate wall time and
+        # recovery-action counts, so repeated gates/recoveries on a
+        # persistently degraded home degrade to check-only instead
+        # of consuming the deadline.
+        self.gate_total_s = 0.0
+        self.gate_launches = 0
+        self.gate_refreshes = 0
+        self.recovery_launches = 0
+        self.last_gate_recovery_at = None
+        self.drawer_failed_at = None
+        self.overflow_failed_at = None
         self.report = {
             "meta": {
                 "tool": "re/ui5.py (round 5 slice B: UI + storage)",
@@ -373,6 +453,14 @@ class Runner:
                             "playback, no ad clicks, no update "
                             "acceptance, legal test HLS (mux.dev) "
                             "only, no event/channel name listing",
+                "deadlines_s": {
+                    "core_leg_start": CORE_DEADLINE_S,
+                    "optional_leg_start": OPTIONAL_DEADLINE_S,
+                    "storage": "always",
+                    "health_gate_per_call": HEALTH_GATE_BUDGET_S,
+                    "health_gate_total": HEALTH_GATE_TOTAL_BUDGET_S,
+                    "drawer_per_call": DRAWER_BUDGET_S,
+                },
             },
             "steps": [],
             "screens": [],
@@ -387,8 +475,11 @@ class Runner:
     def elapsed(self):
         return time.monotonic() - self.started
 
-    def past_deadline(self):
-        return self.elapsed() > SOFT_DEADLINE_S
+    def past_deadline(self, limit_s=OPTIONAL_DEADLINE_S):
+        return self.elapsed() > limit_s
+
+    def past_core_deadline(self):
+        return self.elapsed() > CORE_DEADLINE_S
 
     def run(self, cmd, timeout):
         t0 = time.monotonic()
@@ -434,19 +525,34 @@ class Runner:
     def shell(self, command, timeout=30):
         return self.adb(["shell", command], timeout=timeout)
 
-    def step(self, name, fn, optional=False):
-        if optional and self.past_deadline():
+    def step(self, name, fn, optional=False, tier=None):
+        """tier: "core" (start before CORE_DEADLINE_S), "optional"
+        (start before OPTIONAL_DEADLINE_S, reserving the tail for
+        storage), or "always" (storage/aggregates/setup). The legacy
+        optional=True maps to the optional tier."""
+        if tier is None:
+            tier = "optional" if optional else "always"
+        limit = {"core": CORE_DEADLINE_S,
+                 "optional": OPTIONAL_DEADLINE_S}.get(tier)
+        if limit is not None and self.past_deadline(limit):
+            status = ("skipped_soft_deadline" if tier == "optional"
+                      else "skipped_core_deadline")
             self.report["steps"].append({
-                "name": name, "ok": False, "skipped": "soft deadline",
+                "name": name, "ok": False, "tier": tier,
+                "skipped": f"{tier} deadline",
+                "elapsed_s": round(self.elapsed(), 1),
                 "duration_s": 0})
-            self.verdict(name, "skipped_soft_deadline")
+            self.verdict(name, status,
+                         {"elapsed_s": round(self.elapsed(), 1),
+                          "deadline_s": limit})
             return None
         t0 = time.monotonic()
         try:
             detail = fn()
             ok = not (isinstance(detail, dict)
                       and detail.get("ok") is False)
-            entry = {"name": name, "ok": ok,
+            entry = {"name": name, "ok": ok, "tier": tier,
+                     "elapsed_s": round(self.elapsed(), 1),
                      "duration_s": round(time.monotonic() - t0, 2)}
             if detail is not None:
                 entry["detail"] = detail
@@ -454,7 +560,9 @@ class Runner:
             return detail
         except Exception as exc:  # a step failure is evidence
             self.report["steps"].append({
-                "name": name, "ok": False, "error": cap(repr(exc)),
+                "name": name, "ok": False, "tier": tier,
+                "error": cap(repr(exc)),
+                "elapsed_s": round(self.elapsed(), 1),
                 "duration_s": round(time.monotonic() - t0, 2)})
             self.verdict(name, "error", cap(repr(exc), 160))
             return None
@@ -711,12 +819,14 @@ class Runner:
     # keep raw text/desc for matching; the emitted screen census only
     # carries allowlisted/category/safe-context labels plus counts.
 
-    def _capture_raw(self):
+    def _capture_raw(self, dump_timeout=20, cat_timeout=15,
+                     exec_out_fallback=True):
         self.shell("uiautomator dump /sdcard/window_dump.xml",
-                   timeout=20)
-        res = self.shell("cat /sdcard/window_dump.xml", timeout=15)
+                   timeout=dump_timeout)
+        res = self.shell("cat /sdcard/window_dump.xml",
+                         timeout=cat_timeout)
         xml_text = res["stdout"]
-        if "<hierarchy" not in xml_text:
+        if "<hierarchy" not in xml_text and exec_out_fallback:
             res = self.adb(["exec-out", "cat",
                             "/sdcard/window_dump.xml"], timeout=30)
             xml_text = res["stdout"]
@@ -1036,17 +1146,29 @@ class Runner:
                 "buttons": buttons}
 
     def dump_screen(self, label, context="app", expect_app=True,
-                    recover=True, record_screen=True, settle_loading=True):
+                    recover=True, record_screen=True, settle_loading=True,
+                    budget_s=DUMP_SCREEN_BUDGET_S):
         """Capture + census with system-dialog dismissal, ad-gate
         wait/BACK (never an ad tap), foreign-foreground recovery and
-        one loading settle. Returns (screen, nodes, cleanup)."""
+        one loading settle. Returns (screen, nodes, cleanup).
+        Fix round 2: wall-budgeted (budget_s) with at most ONE
+        recovery relaunch, itself under a global cap -- this loop
+        nested inside health gates was a deadline sink on degraded
+        screens (CI 50062546064). On budget exhaustion the freshest
+        capture is returned as-is; callers proceed and record it."""
         cleanup = {"context": label, "attempts": 0, "clean": False,
                    "dialog_taps": [], "dialog_tap_count": 0,
                    "actions": [], "ad_gate_waits": 0,
+                   "budget_s": budget_s, "budget_exceeded": False,
                    "final_top_activity": None}
         capture = {"error": "no capture attempted", "nodes": []}
         relaunches = backs = loading_waits = 0
+        deadline = time.monotonic() + budget_s
         for attempt in range(MAX_CAPTURE_ATTEMPTS):
+            if attempt and time.monotonic() > deadline:
+                cleanup["budget_exceeded"] = True
+                cleanup["actions"].append("dump_budget_exceeded")
+                break
             cleanup["attempts"] = attempt + 1
             capture = self._capture_raw()
             if capture["error"]:
@@ -1135,12 +1257,15 @@ class Runner:
                 backs += 1
                 time.sleep(2)
                 continue
-            if relaunches < 2:
+            if relaunches < 1 \
+                    and self.recovery_launches < MAX_RECOVERY_LAUNCHES \
+                    and time.monotonic() < deadline:
                 if top and not self._is_launcher_top(top):
                     self.keyevent(3, "HOME_before_relaunch",
                                   cleanup["actions"])
                     time.sleep(1)
                 relaunches += 1
+                self.recovery_launches += 1
                 cleanup["actions"].append("relaunch_app")
                 self.start_app(f"{label}-recovery")
                 self.wait_for_app_top(timeout_s=12,
@@ -1150,7 +1275,12 @@ class Runner:
                 continue
             break
         cleanup["dialog_tap_count"] = len(cleanup["dialog_taps"])
-        top = self.top_activity()
+        cleanup["duration_s"] = round(
+            budget_s - (deadline - time.monotonic()), 2)
+        # Reuse the in-loop top check on a clean capture instead of
+        # paying another dumpsys; re-query only when stale/absent.
+        top = cleanup["final_top_activity"] if cleanup["clean"] \
+            else self.top_activity()
         cleanup["final_top_activity"] = top
         if capture["error"]:
             screen = {"label": label, "context": context,
@@ -1277,37 +1407,113 @@ class Runner:
         return bool({"live events", "sports", "categories"}
                     & labels) and "sports" in labels
 
+    def _cheap_capture(self, label, context="app",
+                       record_screen=False):
+        """ONE raw hierarchy capture + census, NO dump_screen
+        recovery loop, NO ad/splash/loading waits, short timeouts,
+        no exec-out fallback. App-on-top is inferred from hierarchy
+        packages (the dump is the active window); dumpsys
+        top_activity is paid only when no app nodes are present and
+        the foreground is genuinely ambiguous. This is the health
+        gate / back-to-home / drawer-recovery capture (fix round 2:
+        gates must be cheap and non-blocking). Returns
+        (screen, nodes); screen carries top_activity (may be None
+        when inferred), top_source and app_top_inferred."""
+        capture = self._capture_raw(dump_timeout=12, cat_timeout=8,
+                                    exec_out_fallback=False)
+        nodes = capture["nodes"]
+        app_nodes = sum(1 for n in nodes
+                        if n["package"] == self.package)
+        launcher_nodes = sum(
+            1 for n in nodes if n["package"] in LAUNCHER_PACKAGES)
+        top = None
+        top_source = "hierarchy_packages"
+        app_top = app_nodes > 0 and launcher_nodes == 0
+        if app_nodes == 0 and not capture["error"]:
+            top = self.top_activity()
+            top_source = "dumpsys_no_app_nodes"
+            app_top = bool(top and top.startswith(
+                self.package + "/"))
+        if capture["error"]:
+            screen = {"label": label, "context": context,
+                      "top_activity": top, "top_source": top_source,
+                      "app_top_inferred": False,
+                      "error": capture["error"], "controls": {},
+                      "known_labels": [], "category_examples": []}
+        else:
+            screen = self.census_screen(label, context, capture, top)
+            screen["top_source"] = top_source
+            screen["app_top_inferred"] = app_top
+            scan = residual_scan({k: screen[k] for k in
+                                  ("known_labels",
+                                   "category_examples",
+                                   "resource_id_tails")})
+            screen["residual"] = scan
+            if scan["total"] > 0:
+                screen["known_labels"] = []
+                screen["category_examples"] = []
+                screen["resource_id_tails"] = []
+                screen["labels_dropped_residual"] = True
+        if record_screen:
+            self.report["screens"].append(screen)
+        return screen, nodes
+
     def back_to_home(self, max_backs=4):
-        """BACK (bounded) until bottom tabs visible; relaunch if the
-        app was exited / left. Returns (screen, nodes, record)."""
-        record = {"backs": 0, "relaunched": False, "home": False}
-        screen, nodes, _c = self.dump_screen(
-            "return-home-check", context="app", record_screen=False)
+        """BACK (bounded, cheap captures) until bottom tabs visible.
+        Relaunch ONLY if the app is not on top (exited/left) and the
+        global recovery-launch cap allows; a merely deep in-app
+        stack is recorded degraded and left for the next leg's gate
+        instead of being relaunched away. Wall-budgeted; never
+        blocks a leg. Returns (screen, nodes, record)."""
+        record = {"backs": 0, "relaunched": False, "home": False,
+                  "degraded": False}
+        t0 = time.monotonic()
+        screen, nodes = self._cheap_capture("return-home-check")
         for _ in range(max_backs):
             if self.home_visible(nodes) \
                     and not self._drawer_open(nodes) \
                     and not self._overlay_open(nodes):
                 record["home"] = True
-                self.current_screen = "home"
-                return screen, nodes, record
+                break
+            if screen.get("error") \
+                    or time.monotonic() - t0 > BACK_HOME_BUDGET_S:
+                record["degraded"] = True
+                record["reason"] = screen.get("error") \
+                    or "back_home_budget_exceeded"
+                break
+            if not screen.get("app_top_inferred"):
+                break   # exited/left: relaunch below, no BACK spam
             # Exit-confirm dialog: cancel/back, never confirm exit
             # unless the exit leg itself is being probed.
-            self.back()
+            self.back(settle_s=1.2)
             record["backs"] += 1
-            screen, nodes, _c = self.dump_screen(
-                "return-home-check", context="app",
-                record_screen=False)
-            top = screen.get("top_activity") or ""
-            if top and not top.startswith(self.package + "/"):
+            screen, nodes = self._cheap_capture("return-home-check")
+            if not screen.get("app_top_inferred") \
+                    and not screen.get("error"):
                 break
-        if not record["home"]:
-            self.launch("return-home-relaunch")
+        if not record["home"] and self.home_visible(nodes) \
+                and not self._drawer_open(nodes) \
+                and not self._overlay_open(nodes):
+            record["home"] = True   # final BACK landed home
+        if record["home"]:
+            self.current_screen = "home"
+        elif not screen.get("error") \
+                and not screen.get("app_top_inferred") \
+                and self.recovery_launches < MAX_RECOVERY_LAUNCHES \
+                and time.monotonic() - t0 <= BACK_HOME_BUDGET_S:
+            self.recovery_launches += 1
             record["relaunched"] = True
-            screen, nodes, _c = self.dump_screen(
-                "home-after-relaunch", context="app")
-            record["home"] = self.home_visible(nodes)
+            self.start_app("return-home-relaunch")
+            screen, nodes = self._cheap_capture(
+                "home-after-relaunch", record_screen=True)
+            record["home"] = self.home_visible(nodes) \
+                and not self._drawer_open(nodes)
+            record["degraded"] = not record["home"]
             if record["home"]:
                 self.current_screen = "home"
+        else:
+            record["degraded"] = True
+        record["duration_s"] = round(time.monotonic() - t0, 2)
         return screen, nodes, record
 
     # -- health gate / shape helpers (fix round) -------------------------
@@ -1463,8 +1669,16 @@ class Runner:
         top = (screen or {}).get("top_activity")
         app_nodes = sum(1 for n in nodes
                         if n["package"] == self.package)
-        app_top = bool(top and top.startswith(self.package + "/"))
-        home = self.home_visible(nodes)
+        # Cheap captures infer app-on-top from hierarchy packages
+        # and may carry no dumpsys top_activity (fix round 2).
+        app_top = bool(top and top.startswith(self.package + "/")) \
+            or bool((screen or {}).get("app_top_inferred"))
+        labels = {norm_label(v) for n in nodes
+                  if n["package"] == self.package
+                  for v in (n["text"], n["desc"]) if v}
+        tab_labels = sorted(labels & {"live events", "sports",
+                                      "categories"})
+        home = self.home_visible(nodes) or len(tab_labels) >= 2
         drawer = self._drawer_open(nodes)
         overlay = self._overlay_open(nodes)
         reasons = []
@@ -1473,27 +1687,38 @@ class Runner:
                            else "app_not_on_top")
         if app_top and not home:
             reasons.append("home_tabs_not_visible")
-        if app_nodes < HEALTH_MIN_APP_NODES:
-            reasons.append(
-                f"app_nodes_{app_nodes}_below_{HEALTH_MIN_APP_NODES}")
         if drawer:
             reasons.append("drawer_open")
         if overlay:
             reasons.append("overlay_open")
+        if (screen or {}).get("error"):
+            reasons.append("capture_error")
+        quality_notes = []
+        if app_nodes < HEALTH_MIN_APP_NODES:
+            # Quality shape only: a sparse tab shell (empty
+            # catalogue / still loading rows) is navigable and
+            # must not trigger relaunch/refresh thrash.
+            quality_notes.append(
+                f"app_nodes_{app_nodes}_below_{HEALTH_MIN_APP_NODES}")
+        navigable = app_top and home and not drawer and not overlay \
+            and not (screen or {}).get("error")
         return {
             "top_activity": top, "app_top": app_top,
+            "top_source": (screen or {}).get("top_source"),
             "launcher_top": self._is_launcher_top(top),
             "node_count": len(nodes), "app_node_count": app_nodes,
-            "home_tabs_visible": home, "drawer_open": drawer,
-            "overlay_open": overlay,
+            "home_tabs_visible": home, "tab_labels": tab_labels,
+            "drawer_open": drawer, "overlay_open": overlay,
             "row_candidates": (screen or {}).get(
                 "controls", {}).get("row_candidates"),
-            "healthy": app_top and home and not drawer
-            and not overlay and app_nodes >= HEALTH_MIN_APP_NODES,
+            "navigable": navigable,
+            "healthy": navigable,
+            "degraded": not navigable,
             "reasons": reasons,
+            "quality_notes": quality_notes,
         }
 
-    def _tap_refresh(self, nodes):
+    def _tap_refresh(self, nodes, settle_s=4.0):
         """Tap an exact Refresh top action (chip-sized tap bounds in
         the toolbar zone only, never a row). Returns True if tapped."""
         width, height = self._display_size(nodes)
@@ -1512,76 +1737,176 @@ class Runner:
         if not candidates:
             return False
         candidates.sort(key=lambda item: (item[0], item[1]))
-        return self.tap_node(candidates[0][2], settle_s=4.0)
+        return self.tap_node(candidates[0][2], settle_s=settle_s)
 
-    def ensure_healthy_home(self, label):
-        """Pre-navigation health gate. Healthy = app on top + home
-        tabs + sane app-node count, no drawer/overlay. Launcher or
-        degraded (the 34-node screens of CI 50059339312) triggers
-        relaunch + settle + Refresh, bounded; a merely-off-home app
-        screen is backed home first. Never raises; the record lands
-        in report['health_gates'] either way."""
+    def ensure_healthy_home(self, label, allow_recovery=True,
+                            initial=None):
+        """Cheap, non-blocking pre-navigation health gate (fix
+        round 2). ONE raw capture; if navigable (app on top + home
+        tabs, no drawer/overlay -- node count is quality shape
+        only) return immediately. If degraded, at most ONE recovery
+        action (system-dialog Wait tap / BACK / Refresh tap /
+        launch / settle wait, chosen by diagnosis), then ONE
+        recheck capture; the freshest screen/nodes are returned
+        either way and the leg proceeds, recording degraded state
+        instead of looping. Launches/refreshes are globally capped
+        with a cooldown, cumulative gate time is capped, and no
+        recovery starts inside the core-deadline reserve -- a gate
+        can never consume the deadline it guards. Never raises."""
+        t0 = time.monotonic()
         record = {"label": label, "checks": [], "actions": [],
-                  "healthy": False}
-        refresh_tried = relaunch_tried = home_tried = False
-        screen, nodes = None, []
-        for round_no in range(HEALTH_MAX_RECOVERY_ROUNDS + 1):
-            screen, nodes, _c = self.dump_screen(
-                f"pre:health-{label}", context="app",
-                record_screen=False)
-            check = self._health_assessment(screen, nodes)
-            record["checks"].append(check)
-            if check["healthy"]:
-                record["healthy"] = True
-                self.current_screen = "home"
-                break
-            if round_no >= HEALTH_MAX_RECOVERY_ROUNDS:
-                break
-            if check["drawer_open"]:
-                record["actions"].append("back_close_drawer")
-                self.back()
-                continue
-            if not check["app_top"]:
-                record["actions"].append("relaunch_settle_refresh")
-                relaunch_tried = True
-                self.launch(f"health-{label}-relaunch")
-                time.sleep(3)
-                _s, fresh, _c = self.dump_screen(
-                    f"pre:health-{label}-refresh", context="app",
-                    record_screen=False)
-                if self._tap_refresh(fresh):
-                    refresh_tried = True
-                    record["actions"].append("refresh_after_relaunch")
-                continue
-            if not check["home_tabs_visible"] \
-                    and check["app_node_count"] \
-                    >= HEALTH_MIN_APP_NODES and not home_tried:
-                home_tried = True
-                record["actions"].append("back_to_home")
-                self.back_to_home()
-                continue
-            if not refresh_tried and self._tap_refresh(nodes):
-                refresh_tried = True
-                record["actions"].append("refresh_degraded_home")
-                continue
-            if not relaunch_tried:
-                relaunch_tried = True
-                record["actions"].append("relaunch_settle_refresh")
-                self.launch(f"health-{label}-relaunch")
-                time.sleep(3)
-                _s, fresh, _c = self.dump_screen(
-                    f"pre:health-{label}-refresh", context="app",
-                    record_screen=False)
-                if self._tap_refresh(fresh):
-                    refresh_tried = True
-                    record["actions"].append("refresh_after_relaunch")
-                continue
-            record["actions"].append("back_bounded")
-            self.back()
-        record["final"] = record["checks"][-1] if record["checks"] \
-            else None
+                  "healthy": False, "navigable": False,
+                  "degraded": True, "dumps": 0, "launches": 0,
+                  "refreshes": 0, "check_only": False,
+                  "recovery_skipped_reason": None}
+        if initial is None and \
+                self.gate_total_s >= HEALTH_GATE_TOTAL_BUDGET_S:
+            # Cumulative gate budget exhausted: do not even capture.
+            # The leg proceeds on its own navigation and records
+            # this degraded gate; gates cannot eat the deadline.
+            record["check_only"] = True
+            record["recovery_skipped_reason"] = \
+                "gate_total_budget_exhausted_no_capture"
+            record["final"] = {
+                "navigable": False, "healthy": False,
+                "degraded": True, "app_top": False,
+                "home_tabs_visible": False, "drawer_open": False,
+                "overlay_open": False, "node_count": 0,
+                "app_node_count": 0,
+                "reasons": ["gate_total_budget_exhausted"],
+                "quality_notes": []}
+            record["duration_s"] = round(
+                time.monotonic() - t0, 2)
+            record["gate_total_s"] = round(self.gate_total_s, 1)
+            self.report["health_gates"].append(record)
+            return {"label": f"pre:health-{label}",
+                    "context": "app", "top_activity": None,
+                    "controls": {}, "known_labels": []}, [], record
+        if initial is not None:
+            # Caller just captured this screen; reuse it instead of
+            # paying a second dump for the same check.
+            screen, nodes = initial
+            record["initial_capture_reused"] = True
+        else:
+            screen, nodes = self._cheap_capture(
+                f"pre:health-{label}")
+            record["dumps"] += 1
+        check = self._health_assessment(screen, nodes)
+        record["checks"].append(check)
+        if not check["navigable"]:
+            action, skip_reason = self._gate_recovery_plan(
+                label, screen, nodes, check, allow_recovery, t0)
+            if action is None:
+                record["check_only"] = True
+                record["recovery_skipped_reason"] = skip_reason
+            else:
+                record["actions"].append(action)
+                if action == "launch":
+                    record["launches"] += 1
+                elif action == "refresh":
+                    record["refreshes"] += 1
+                screen, nodes = self._cheap_capture(
+                    f"pre:health-{label}-recheck")
+                record["dumps"] += 1
+                check = self._health_assessment(screen, nodes)
+                record["checks"].append(check)
+        record["healthy"] = check["navigable"]
+        record["navigable"] = check["navigable"]
+        record["degraded"] = not check["navigable"]
+        record["final"] = check
+        record["duration_s"] = round(time.monotonic() - t0, 2)
+        self.gate_total_s += record["duration_s"]
+        record["gate_total_s"] = round(self.gate_total_s, 1)
+        if check["navigable"]:
+            self.current_screen = "home"
         self.report["health_gates"].append(record)
         return screen, nodes, record
+
+    def _gate_recovery_plan(self, label, screen, nodes, check,
+                            allow_recovery, t0):
+        """Pick and perform the gate's single recovery action.
+        Returns (action_name, None) or (None, skip_reason). BACK and
+        settle waits are always allowed (cheap, state-preserving);
+        launch/refresh obey global caps + cooldown + budgets."""
+        if screen.get("error"):
+            return None, "capture_error_proceed_degraded"
+        if not allow_recovery:
+            return None, "recovery_not_allowed"
+        if time.monotonic() - t0 > HEALTH_GATE_BUDGET_S:
+            return None, "gate_budget_exceeded"
+        if self.gate_total_s >= HEALTH_GATE_TOTAL_BUDGET_S:
+            return None, "gate_total_budget_exhausted"
+        if self.elapsed() > CORE_DEADLINE_S \
+                - HEALTH_GATE_CORE_RESERVE_S:
+            return None, "core_deadline_reserve"
+        # System ANR/stopped dialog over the app: Wait/Close only,
+        # system-owned button only (same hygiene as dump_screen).
+        dialog = self._system_dialog({"nodes": nodes})
+        if dialog is not None and dialog["buttons"]:
+            for wanted in SYSTEM_DIALOG_BUTTONS_FIRST:
+                for node in dialog["buttons"]:
+                    if norm_label(node["text"] or node["desc"]) \
+                            == wanted:
+                        center = bounds_center(node["tap_bounds"])
+                        self.shell(
+                            f"input tap {center[0]} {center[1]}",
+                            timeout=15)
+                        time.sleep(2)
+                        return f"system_dialog_{wanted}", None
+        top = check.get("top_activity") or ""
+        if check["drawer_open"] or check["overlay_open"]:
+            self.back(settle_s=1.2)
+            return "back_close_drawer_or_overlay", None
+        if not check["app_top"]:
+            if top.startswith(tuple(p + "/" for p in AD_PACKAGES)) \
+                    or (top and not check["launcher_top"]):
+                # Ad/foreign foreground: BACK out, never tap it,
+                # never relaunch over it.
+                self.back(settle_s=1.2)
+                return "back_from_foreign_foreground", None
+            return self._gate_launch(label)
+        if check["app_node_count"] >= HEALTH_MIN_APP_NODES:
+            # Full in-app sub-screen without tab shell: one BACK
+            # toward home; deeper stacks are the leg's business.
+            self.back(settle_s=1.2)
+            return "back_toward_home", None
+        # Sparse in-app screen (splash/loading/empty shell): the
+        # round-1 lesson was Refresh fixing this shape; tap it if
+        # present and budget allows, else just settle once. No
+        # relaunch -- the app is already on top.
+        if self._gate_refresh_allowed():
+            if self._tap_refresh(nodes, settle_s=2.5):
+                self.gate_refreshes += 1
+                self.last_gate_recovery_at = time.monotonic()
+                return "refresh", None
+        if self._gate_cooldown_active():
+            return None, "sparse_screen_recovery_cooldown"
+        self.last_gate_recovery_at = time.monotonic()
+        time.sleep(3)
+        return "settle_wait", None
+
+    def _gate_cooldown_active(self):
+        return self.last_gate_recovery_at is not None and \
+            time.monotonic() - self.last_gate_recovery_at \
+            < HEALTH_RECOVERY_COOLDOWN_S
+
+    def _gate_refresh_allowed(self):
+        return self.gate_refreshes < HEALTH_GATE_MAX_REFRESHES \
+            and not self._gate_cooldown_active()
+
+    def _gate_launch(self, label):
+        if self.gate_launches >= HEALTH_GATE_MAX_LAUNCHES:
+            return None, "gate_launch_cap_exhausted"
+        if self._gate_cooldown_active():
+            return None, "gate_recovery_cooldown"
+        self.gate_launches += 1
+        self.last_gate_recovery_at = time.monotonic()
+        # start_app only (am start -W + settle): launch()'s
+        # wait_for_app_top polling + possible second relaunch was
+        # part of the round-1 gate cost.
+        self.start_app(f"health-{label}-relaunch")
+        time.sleep(2)
+        return "launch", None
 
     def _overlay_open(self, nodes):
         labels = {norm_label(v) for n in nodes
@@ -1653,61 +1978,61 @@ class Runner:
         return [item[3] for item in candidates]
 
     def _recover_home_if_needed(self, label, nodes):
-        """After a failed drawer/overflow strategy the app may be on
-        a sub-screen or degraded; restore a healthy home before the
-        next strategy. Returns fresh nodes."""
-        screen = {"top_activity": self.top_activity(),
-                  "controls": {}}
-        check = self._health_assessment(screen, nodes)
-        if check["healthy"]:
+        """After a failed drawer/overflow strategy: CHEAP recovery
+        only (fix round 2 -- this used to run a full health gate
+        after every failed strategy). If still on the tab shell,
+        reuse the attempt nodes for the next strategy; if a
+        strategy landed on a sub-screen/overlay, one BACK + one
+        cheap capture; never a launch/refresh between strategies.
+        Returns nodes for the next strategy."""
+        if self.home_visible(nodes) \
+                and not self._drawer_open(nodes) \
+                and not self._overlay_open(nodes):
             return nodes
-        _screen, fresh, _record = self.ensure_healthy_home(label)
+        if not any(n["package"] == self.package for n in nodes):
+            return nodes   # degraded/foreign: next strategy records it
+        self.back(settle_s=1.2)
+        _screen, fresh = self._cheap_capture(f"pre:{label}")
+        self.report.setdefault("strategy_recoveries", []).append({
+            "label": label, "action": "back_once_cheap_capture",
+            "home_visible_after": self.home_visible(fresh)})
         return fresh
 
-    def open_drawer(self, screen_label="drawer"):
+    def open_drawer(self, screen_label="drawer",
+                    bypass_cooldown=False):
         """Open the navigation drawer, verified by drawer item
         labels appearing. Strategies in order: (1) left-edge swipe
         from x=0, (2) hamburger content-desc / resource-id variants,
-        (3) top-left clickable nodes by bounds. A health gate runs
-        first (CI 50059339312 tried this on a 34-node degraded
-        screen). The winning strategy is recorded in
+        (3) top-left clickable nodes by bounds. Fix round 2: cheap
+        captures only, ONE cheap health gate before strategies (not
+        per strategy), a per-call wall budget (DRAWER_BUDGET_S)
+        checked before every strategy, and a failure cooldown so
+        repeated callers (playlist branches, settings) do not
+        re-run every strategy on a persistently unopenable drawer.
+        The winning strategy is recorded in
         report['drawer_open_attempts'] and returned as method;
         (screen, nodes, None) if every strategy fails."""
-        _pre, nodes, _c = self.dump_screen(
-            "pre:drawer", context="app", record_screen=False)
-        if self._drawer_open(nodes):
-            screen, nodes, _c = self.dump_screen(screen_label,
-                                                 context="drawer")
-            self.last_drawer_strategy = "already_open"
-            self.edge(screen_label, "drawer already open", True)
-            return screen, nodes, "already_open"
-        check = self._health_assessment(_pre, nodes)
-        if not check["healthy"]:
-            _screen, nodes, _record = self.ensure_healthy_home(
-                "drawer")
-            if self._drawer_open(nodes):
-                screen, nodes, _c = self.dump_screen(
-                    screen_label, context="drawer")
-                self.last_drawer_strategy = "already_open"
-                self.edge(screen_label, "drawer already open", True)
-                return screen, nodes, "already_open"
+        t0 = time.monotonic()
+        deadline = t0 + DRAWER_BUDGET_S
         attempts = []
-
-        def attempt(strategy, act):
-            act()
-            screen, fresh, _c = self.dump_screen(
-                screen_label, context="drawer", record_screen=False)
-            evidence = self._drawer_evidence(fresh)
-            attempts.append({"strategy": strategy,
-                             "verified": evidence["opened"],
-                             "evidence": evidence})
-            return screen, fresh, evidence["opened"]
 
         def finish(screen, fresh, method):
             self.report["drawer_open_attempts"].append({
                 "screen_label": screen_label, "method": method,
-                "attempts": attempts})
+                "attempts": attempts,
+                "duration_s": round(time.monotonic() - t0, 2),
+                "budget_s": DRAWER_BUDGET_S,
+                "budget_exceeded": time.monotonic() > deadline})
             self.last_drawer_strategy = method
+            if method is None:
+                # A cooldown skip must not extend its own cooldown,
+                # or repeated callers lock the drawer out forever.
+                if not any(a.get("strategy")
+                           == "drawer_failure_cooldown"
+                           for a in attempts):
+                    self.drawer_failed_at = time.monotonic()
+            else:
+                self.drawer_failed_at = None
             if screen is not None:
                 self.report["screens"].append(screen)
             self.edge(screen_label,
@@ -1716,8 +2041,58 @@ class Runner:
                       f"top={(screen or {}).get('top_activity')}")
             return screen, fresh, method
 
+        def already_open(nodes):
+            screen, fresh = self._cheap_capture(
+                screen_label, context="drawer")
+            return finish(screen, fresh, "already_open")
+
+        _pre, nodes = self._cheap_capture("pre:drawer")
+        if self._drawer_open(nodes):
+            return already_open(nodes)
+        if not bypass_cooldown \
+                and self.drawer_failed_at is not None and \
+                time.monotonic() - self.drawer_failed_at \
+                < HEALTH_RECOVERY_COOLDOWN_S:
+            attempts.append({
+                "strategy": "drawer_failure_cooldown",
+                "verified": False,
+                "evidence": {"reason": "all strategies failed "
+                                       "recently; not re-running "
+                                       "them this call"}})
+            return finish(_pre, nodes, None)
+        check = self._health_assessment(_pre, nodes)
+        if not check["navigable"]:
+            _screen, nodes, _record = self.ensure_healthy_home(
+                "drawer", initial=(_pre, nodes))
+            if self._drawer_open(nodes):
+                return already_open(nodes)
+
+        def attempt(strategy, act):
+            act()
+            screen, fresh = self._cheap_capture(
+                screen_label, context="drawer")
+            evidence = self._drawer_evidence(fresh)
+            attempts.append({"strategy": strategy,
+                             "verified": evidence["opened"],
+                             "evidence": evidence,
+                             "elapsed_in_call_s": round(
+                                 time.monotonic() - t0, 2)})
+            return screen, fresh, evidence["opened"]
+
+        def budget_left(strategy):
+            if time.monotonic() <= deadline:
+                return True
+            attempts.append({"strategy": strategy,
+                             "verified": False,
+                             "evidence": {"reason":
+                                          "drawer_budget_exceeded"}})
+            return False
+
+        screen = _pre
         # 1. Left-edge swipe gesture (drawer edge drag; horizontal
         #    only, never a row tap, so no playback risk).
+        if not budget_left("edge_swipe"):
+            return finish(screen, nodes, None)
         width, height = self._display_size(nodes)
         screen, nodes, opened = attempt(
             "edge_swipe",
@@ -1762,7 +2137,7 @@ class Runner:
                     hamburger = node
                     hamburger_method = "hamburger_rid_tail"
                     break
-        if hamburger is not None:
+        if hamburger is not None and budget_left(hamburger_method):
             screen, nodes, opened = attempt(
                 hamburger_method,
                 lambda: self.tap_node(hamburger, settle_s=2.5))
@@ -1770,7 +2145,7 @@ class Runner:
                 return finish(screen, nodes, hamburger_method)
             nodes = self._recover_home_if_needed("drawer-retry",
                                                  nodes)
-        else:
+        elif hamburger is None:
             attempts.append({"strategy": "hamburger_content_desc",
                              "verified": False,
                              "evidence": {"reason":
@@ -1778,6 +2153,9 @@ class Runner:
         # 3. Top-left clickable nodes by bounds (not just icon
         #    shape), each verified, bounded to three candidates.
         for index in range(3):
+            if not budget_left(
+                    f"top_left_clickable_bounds_{index}"):
+                break
             candidates = self._toolbar_candidates(nodes, "left")
             if index >= len(candidates):
                 break
@@ -1796,10 +2174,12 @@ class Runner:
     def _open_overflow_menu(self, screen_label="overflow-menu"):
         """Overflow (three-dot) menu via content-desc variants, then
         top-right clickable bounds candidates, verified by menu
-        labels appearing. Returns (screen, nodes, method|None)."""
-        _pre, nodes, _c = self.dump_screen(
-            f"pre:{screen_label}", context="app",
-            record_screen=False)
+        labels appearing. Cheap captures, per-call wall budget and
+        a failure cooldown (fix round 2, same as open_drawer).
+        Returns (screen, nodes, method|None)."""
+        t0 = time.monotonic()
+        deadline = t0 + OVERFLOW_BUDGET_S
+        _pre, nodes = self._cheap_capture(f"pre:{screen_label}")
         menuish = {"settings", "playlists", "playlists/iptv",
                    "share", "about", "exit", "update app", "update",
                    "notifications", "telegram", "contact",
@@ -1830,29 +2210,53 @@ class Runner:
                 self._toolbar_candidates(nodes, "right")[:2]):
             targets.append(
                 (f"top_right_clickable_bounds_{index}", candidate))
-        screen = None
+        screen = _pre
+        if self.overflow_failed_at is not None and \
+                time.monotonic() - self.overflow_failed_at \
+                < HEALTH_RECOVERY_COOLDOWN_S:
+            attempts.append({
+                "strategy": "overflow_failure_cooldown",
+                "verified": False, "menu_labels": [],
+                "reason": "all strategies failed recently"})
+            targets = []
         for method, target in targets:
+            if time.monotonic() > deadline:
+                attempts.append({
+                    "strategy": method, "verified": False,
+                    "menu_labels": [],
+                    "reason": "overflow_budget_exceeded"})
+                break
             self.tap_node(target, settle_s=2.5)
-            screen, nodes, _c = self.dump_screen(
-                screen_label, context="menu", record_screen=False)
+            screen, nodes = self._cheap_capture(
+                screen_label, context="menu")
             found = verify(nodes)
             attempts.append({"strategy": method,
                              "verified": bool(found),
                              "menu_labels": found})
             if found:
+                self.overflow_failed_at = None
                 self.report.setdefault(
                     "overflow_open_attempts", []).append({
                         "screen_label": screen_label,
-                        "method": method, "attempts": attempts})
+                        "method": method, "attempts": attempts,
+                        "duration_s": round(
+                            time.monotonic() - t0, 2),
+                        "budget_s": OVERFLOW_BUDGET_S})
                 self.report["screens"].append(screen)
                 self.edge(screen_label,
                           f"open overflow ({method})", True)
                 return screen, nodes, method
             nodes = self._recover_home_if_needed(
                 "overflow-retry", nodes)
+        if not any(a.get("strategy")
+                   == "overflow_failure_cooldown" for a in attempts):
+            self.overflow_failed_at = time.monotonic()
         self.report.setdefault("overflow_open_attempts", []).append({
             "screen_label": screen_label, "method": None,
-            "attempts": attempts})
+            "attempts": attempts,
+            "duration_s": round(time.monotonic() - t0, 2),
+            "budget_s": OVERFLOW_BUDGET_S,
+            "budget_exceeded": time.monotonic() > deadline})
         self.edge(screen_label, "open overflow", False,
                   "no verified overflow menu")
         return screen, nodes, None
@@ -1914,15 +2318,24 @@ class Runner:
         # degraded screen.
         check = self._health_assessment(screen, nodes)
         record["home_health_initial"] = check
-        if not check["healthy"]:
-            _s, nodes, gate = self.ensure_healthy_home("cold-launch")
+        if not check["navigable"]:
+            # Cheap gate reusing this capture; its post-recovery
+            # recheck screen is the freshest home census, so no
+            # extra dump_screen here (fix round 2).
+            gate_screen, nodes, gate = self.ensure_healthy_home(
+                "cold-launch", initial=(screen, nodes))
             record["home_health_gate"] = {
                 "healthy": gate["healthy"],
+                "degraded": gate["degraded"],
                 "actions": gate["actions"],
                 "final": gate["final"]}
-            screen, nodes, _c = self.dump_screen(
-                "home-after-health-gate", context="app")
-            record["top_activity"] = screen.get("top_activity")
+            if gate["actions"]:
+                screen = dict(gate_screen)
+                screen["label"] = "home-after-health-gate"
+                self.report["screens"].append(screen)
+                if screen.get("top_activity"):
+                    record["top_activity"] = \
+                        screen["top_activity"]
         record["home_node_count"] = screen.get("node_count")
         record["home_app_node_count"] = screen.get("app_node_count")
         record["home_row_candidates"] = \
@@ -2048,6 +2461,10 @@ class Runner:
         census_shape = None
         for name in ("All", "Live", "Today", "Finished", "Tomorrow",
                      "Upcoming", "Recent"):
+            if self.past_core_deadline():
+                counts[name] = {"found": False,
+                                "skipped": "core deadline"}
+                continue
             _pre, nodes, _c = self.dump_screen(
                 f"pre:filter-{name.lower()}", context="app",
                 record_screen=False)
@@ -2698,16 +3115,20 @@ class Runner:
         return screen, nodes, matched, detail
 
     def open_playlists(self, label="playlists-home"):
-        """Playlists via drawer items once the drawer opens (health
-        gate + multi-strategy drawer + drawer scroll), then via the
-        overflow menu, then a direct home affordance. Route tried/
-        taken is recorded; branch submissions stay legal-test-only
-        and Xtream stays credential-free (unchanged)."""
+        """Playlists via drawer items once the drawer opens (ONE
+        cheap health gate at entry + multi-strategy drawer + drawer
+        scroll), then via the overflow menu, then a direct home
+        affordance. Fix round 2: no re-gating between routes (that
+        tripled gate cost per branch); cheap back_to_home between
+        routes, degraded state recorded, routes proceed anyway.
+        Route tried/taken is recorded; branch submissions stay
+        legal-test-only and Xtream stays credential-free."""
         patterns = [r"^playlists(/iptv)?$", r"^my playlists$",
                     r"^playlist$", r"^iptv$", r"playlists"]
         route = {"label": label, "routes_tried": []}
         _s, _n, gate = self.ensure_healthy_home("playlists")
         route["health_gate_healthy"] = gate["healthy"]
+        route["health_gate_degraded"] = gate["degraded"]
         screen, nodes, matched, detail = self._goto_via_drawer(
             patterns, label, "playlists", "drawer Playlists/IPTV")
         route["routes_tried"].append(
@@ -2719,8 +3140,9 @@ class Runner:
             self.report.setdefault(
                 "playlists_route_attempts", []).append(route)
             return screen, nodes, matched
-        # Overflow / menu route.
-        _s, _n, _gate = self.ensure_healthy_home("playlists-menu")
+        # Overflow / menu route (cheap return home first; the
+        # drawer route may have left a sub-screen behind).
+        self.back_to_home()
         _os, onodes, omethod = self._open_overflow_menu(
             "playlists-overflow-menu")
         route["routes_tried"].append(
@@ -2743,8 +3165,10 @@ class Runner:
                         "playlists_route_attempts", []).append(route)
                     return screen, nodes, matched
             self.back()
-        # Direct home affordance (guarded: never a catalogue row).
-        _s, nodes, _gate = self.ensure_healthy_home("playlists-home")
+        # Direct home affordance (guarded: never a catalogue row),
+        # searched on the freshest cheap home capture.
+        _s, nodes, _home = self.back_to_home()
+        route["direct_home_degraded"] = _home.get("degraded")
         width, height = self._display_size(nodes)
         node, matched_label = self.find_node(nodes, patterns,
                                              prefer="top")
@@ -2807,6 +3231,10 @@ class Runner:
         """One add-playlist branch: open dialog, choose option,
         census form, optionally fill legal values + submit."""
         record = {"kind": kind, "attempted": True}
+        if self.past_core_deadline():
+            record["attempted"] = False
+            record["skipped"] = "core deadline"
+            return record
         screen, nodes, matched = self.open_playlists(
             f"playlists-before-{kind}")
         if matched is None:
@@ -2969,6 +3397,10 @@ class Runner:
 
     def _legal_entry_menu(self):
         record = {"attempted": True}
+        if self.past_core_deadline():
+            record["attempted"] = False
+            record["skipped"] = "core deadline"
+            return record
         screen, nodes, matched = self.open_playlists(
             "playlists-legal-entry")
         if matched is None:
@@ -3016,7 +3448,10 @@ class Runner:
         return items
 
     def _enumerate_drawer(self):
-        screen, nodes, method = self.open_drawer("drawer-enumerate")
+        # Dedicated drawer leg: retry strategies even if a recent
+        # playlists/settings attempt failed (state may have moved).
+        screen, nodes, method = self.open_drawer(
+            "drawer-enumerate", bypass_cooldown=True)
         if not method:
             return [], screen, nodes
         items = self._drawer_items_only(nodes)
@@ -3062,9 +3497,10 @@ class Runner:
         ordered = sorted(
             items, key=lambda i: norm_label(i["match_text"]) == "exit")
         for index, item in enumerate(ordered):
-            if self.past_deadline():
+            if self.past_core_deadline():
                 record["item_results"].append({
-                    "label": item["label"], "skipped": "soft deadline"})
+                    "label": item["label"],
+                    "skipped": "core deadline"})
                 continue
             try:
                 result = self._explore_drawer_item(item, index)
@@ -3257,9 +3693,10 @@ class Runner:
             r"delete|clear|reset|sign out|log ?out|update|download|"
             r"install|rate|share|navigate up|^back$", re.IGNORECASE)
         for index, item in enumerate(items):
-            if self.past_deadline():
+            if self.past_core_deadline():
                 record["item_results"].append(
-                    {"label": item["label"], "skipped": "soft deadline"})
+                    {"label": item["label"],
+                     "skipped": "core deadline"})
                 continue
             if skip_re.search(item["match_text"]):
                 record["item_results"].append({
@@ -3355,7 +3792,7 @@ class Runner:
             self.back_to_home()
             return {"present": True, "via": "drawer",
                     "drawer_detail": detail}
-        _s, _n, _gate = self.ensure_healthy_home("settings-menu")
+        self.back_to_home()   # cheap; no second gate (fix round 2)
         _os, onodes, omethod = self._open_overflow_menu(
             "settings-overflow-menu")
         if omethod:
@@ -4157,35 +4594,45 @@ class Runner:
                 "update_screens": len(update_screens)}
 
     def run_all(self):
+        # Fix round 2 ordering: CORE legs first (filters, tabs,
+        # favourites, search, playlists, drawer, settings,
+        # event-card boundary) under the core deadline; OPTIONAL
+        # legs (rotation, PiP playback, persistence, offline) only
+        # start before the earlier optional cutoff; storage +
+        # aggregates always run. Playlists precedes the long
+        # drawer-every-item leg so neither can starve the other:
+        # playlists proves drawer opening early, drawer items are
+        # individually core-deadline checked.
         self.step("device_facts", self.device_facts)
         self.step("install", self.install)
         self.step("package_info", self.package_info)
         self.step("system_prep", self.prepare_for_cold_launch)
         self.step("cold_launch_home", self.cold_launch_home)
         self.step("filters_refresh", self.explore_filters_refresh,
-                  optional=True)
-        self.step("event_card_boundary", self.event_card_boundary,
-                  optional=True)
-        self.step("search", self.explore_search, optional=True)
+                  tier="core")
         self.step("favourites_empty", self.explore_favourites_empty,
-                  optional=True)
+                  tier="core")
         self.step("sports_categories", self.explore_sports_categories,
-                  optional=True)
+                  tier="core")
         self.step("favourites_add_remove",
-                  self.explore_favourites_add_remove, optional=True)
-        self.step("playlists", self.explore_playlists, optional=True)
+                  self.explore_favourites_add_remove, tier="core")
+        self.step("search", self.explore_search, tier="core")
+        self.step("playlists", self.explore_playlists, tier="core")
         self.step("drawer_every_item", self.explore_drawer,
-                  optional=True)
+                  tier="core")
         self.step("settings_presence", self.explore_settings_presence,
-                  optional=True)
-        self.step("rotation", self.explore_rotation, optional=True)
+                  tier="core")
+        self.step("event_card_boundary", self.event_card_boundary,
+                  tier="core")
+        self.step("rotation", self.explore_rotation, tier="optional")
         self.step("legal_playback_pip", self.explore_legal_playback_pip,
-                  optional=True)
+                  tier="optional")
         self.step("persistence_restart",
-                  self.explore_persistence_restart, optional=True)
-        self.step("offline", self.explore_offline, optional=True)
-        self.step("storage_forensics", self.explore_storage)
-        self.step("aggregates", self.aggregates)
+                  self.explore_persistence_restart, tier="optional")
+        self.step("offline", self.explore_offline, tier="optional")
+        self.step("storage_forensics", self.explore_storage,
+                  tier="always")
+        self.step("aggregates", self.aggregates, tier="always")
         if self.connectivity_disabled:
             self.shell("svc wifi enable", timeout=20)
             self.shell("svc data enable", timeout=20)
@@ -4221,11 +4668,13 @@ def render_md(report):
     ]
     for feature, entry in report.get("verdicts", {}).items():
         lines.append(f"| {feature} | {entry.get('status')} |")
-    lines += ["", "## Steps", "", "| step | ok | seconds |",
-              "|---|---|---|"]
+    lines += ["", "## Steps", "",
+              "| step | tier | ok | seconds | elapsed_s |",
+              "|---|---|---|---|---|"]
     for entry in report.get("steps", []):
-        lines.append(f"| {entry['name']} | {entry['ok']} | "
-                     f"{entry['duration_s']} |")
+        lines.append(f"| {entry['name']} | {entry.get('tier')} | "
+                     f"{entry['ok']} | {entry['duration_s']} | "
+                     f"{entry.get('elapsed_s')} |")
     lines += ["", "## Screen inventory (hierarchy text census)", ""]
     for screen in report.get("screens", []):
         controls = screen.get("controls", {})
@@ -4261,19 +4710,32 @@ def render_md(report):
         lines.append(f"- {edge['from']} -> {edge['to']} "
                      f"[{edge['action']}] found={edge['found']} "
                      f"{edge.get('detail') or ''}")
-    lines += ["", "## Health gates / navigation robustness", ""]
+    lines += ["", "## Health gates / navigation robustness", "",
+              "Cheap gates (fix round 2): one capture, at most one "
+              "recovery, degraded recorded and leg proceeds; core "
+              "legs before optional, storage always.", ""]
     for gate in report.get("health_gates", []):
         final = gate.get("final") or {}
         lines.append(
             f"- {gate.get('label')}: healthy={gate.get('healthy')} "
+            f"degraded={gate.get('degraded')} "
             f"actions={gate.get('actions')} "
+            f"dumps={gate.get('dumps')} "
+            f"launches={gate.get('launches')} "
+            f"duration_s={gate.get('duration_s')} "
+            f"check_only={gate.get('check_only')} "
+            f"skip_reason={gate.get('recovery_skipped_reason')} "
             f"final nodes={final.get('node_count')} "
             f"app_nodes={final.get('app_node_count')} "
-            f"reasons={final.get('reasons')}")
+            f"reasons={final.get('reasons')} "
+            f"quality={final.get('quality_notes')}")
     for attempt in report.get("drawer_open_attempts", []):
         lines.append(
             f"- drawer open ({attempt.get('screen_label')}): "
-            f"method={attempt.get('method')} strategies="
+            f"method={attempt.get('method')} "
+            f"duration_s={attempt.get('duration_s')} "
+            f"budget_exceeded={attempt.get('budget_exceeded')} "
+            f"strategies="
             f"{[(a.get('strategy'), a.get('verified')) for a in attempt.get('attempts', [])]}")
     if report.get("event_filter_census_shape"):
         lines.append(

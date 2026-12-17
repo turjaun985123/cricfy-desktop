@@ -21,19 +21,47 @@ What this script does, in order:
      (JNI d()->byte[], e()->int, f(byte[],String,String,int)->boolean,
      22 arm64 functions, internal SHA-256, 5 libc imports) are treated
      as expectations to check observation against, never as inputs.
+     Fix round 2 (after CI 50062546064: static scan re-derived 0
+     entries, d/e/f not_found, capstone functions=1, hash-core
+     candidates []): the JNINativeMethod table is evidently built
+     dynamically (stack/relocated/constructed inside JNI_OnLoad),
+     not stored as a static stride-24 table. The static scan is
+     therefore OPTIONAL cross-check evidence only -- 0 entries is
+     the expected shape for a dynamic table and never gates
+     emulation.
   4. Capstone disassembly census (symbolic summary): recursive
-     function discovery from JNI entries / JNI_OnLoad / .init_array /
-     BL targets, per-function instruction/branch/call shape, ADRP
-     xref classification (string category, SHA-256 K/IV table, GOT
-     import, writable global), JNIEnv vtable-slot load candidates,
-     and a scored SHA-256-core candidate ranking. This leg is the
+     function discovery seeded from ALL defined .dynsym function
+     symbols (plus JNI-named NOTYPE symbols), .init_array, the ELF
+     entry point, function-pointer relocations, any static-table
+     entries, and a prologue sweep of .text (candidates after
+     ret/branch/padding, pruned when covered by another body),
+     then recursive BL / tail-call targets. Per-function bodies
+     are bounded by dynsym st_size / next seed / segment end so
+     one body cannot swallow its neighbours. Per-function
+     instruction/branch/call shape, ADRP/ADR/LDR-literal xref
+     classification (string category, SHA-256 K/IV table in LE or
+     BE word order, GOT import, writable global), JNIEnv
+     vtable-slot load candidates, and a scored SHA-256-core
+     candidate ranking. The discovered count is reported against
+     the round-4 expectation of 22 with seed provenance and the
+     signed delta, honestly, whatever it is. This leg is the
      fallback verdict when Unicorn is unavailable or emulation is
      infeasible, and it runs regardless.
   5. Unicorn emulation with SYNTHETIC inputs only, behind a fake
-     JNIEnv/JavaVM implemented in Python: lifecycle is
-     .init_array -> JNI_OnLoad (RegisterNatives capture cross-checks
-     the static table scan) -> one registered entry per fresh
-     instance. Recorded shape only: input/output LENGTH contract,
+     JNIEnv/JavaVM implemented in Python. Emulation does NOT
+     require a static table: it starts from the .dynsym
+     JNI_OnLoad export, lifecycle .init_array -> JNI_OnLoad with
+     RegisterNatives capture (class-name shape, method
+     names/signatures, fnPtr offsets) -> the captured d/e/f
+     entries, one per fresh instance (each instance re-runs
+     JNI_OnLoad and re-captures, so a dynamically built table is
+     re-derived every time; a static-table entry is only a
+     labelled fallback for a name capture missed). If JNI_OnLoad
+     faults / caps / aborts, the fault shape and the partial
+     phase sequence up to the fault are recorded, and any entries
+     captured before the fault are still called, labelled as
+     called after an OnLoad fault. Recorded shape only:
+     input/output LENGTH contract,
      boolean/int return shape for a fixed small synthetic matrix,
      JNI-slot and internal-call phase sequence, global-write counts,
      instruction counts, and determinism (same synthetic input in a
@@ -63,6 +91,7 @@ is the judge.
 """
 
 import argparse
+import bisect
 import collections
 import hashlib
 import json
@@ -111,6 +140,7 @@ STUB_STRIDE = 16
 SENTINEL = 0x71000000          # return-address sentinel (never mapped)
 STACK_BASE = 0x72000000
 STACK_SIZE = 0x100000
+TLS_BASE = 0x73000000          # synthetic TPIDR_EL0 page (canary slot)
 
 JNI_SIGNATURE_RE = re.compile(
     r"^\([A-Za-z0-9/;$\[\]]{0,200}\)[A-Za-z0-9/;$\[\]]{1,64}$")
@@ -546,8 +576,16 @@ def _words_le(hex_words):
 
 
 # Published SHA-256 constants (FIPS 180-4); presence + offset only.
+# Both word orders: a core may store K/IV big-endian and byte-reverse
+# on load, which an LE-only scan would miss entirely.
 SHA256_K_LE = _words_le(["428a2f98", "71374491", "b5c0fbcf", "e9b5dba5"])
 SHA256_IV_LE = _words_le(["6a09e667", "bb67ae85", "3c6ef372", "a54ff53a"])
+SHA256_K_BE = b"".join(
+    bytes.fromhex(w) for w in
+    ("428a2f98", "71374491", "b5c0fbcf", "e9b5dba5"))
+SHA256_IV_BE = b"".join(
+    bytes.fromhex(w) for w in
+    ("6a09e667", "bb67ae85", "3c6ef372", "a54ff53a"))
 
 
 def scan_strings_and_constants(data, elf):
@@ -592,6 +630,8 @@ def scan_strings_and_constants(data, elf):
 
     k_hits = find_constant(SHA256_K_LE)
     iv_hits = find_constant(SHA256_IV_LE)
+    k_be_hits = find_constant(SHA256_K_BE)
+    iv_be_hits = find_constant(SHA256_IV_BE)
     summary = {
         "nul_terminated_printable_strings": len(strings),
         "categories": dict(categories.most_common()),
@@ -600,6 +640,10 @@ def scan_strings_and_constants(data, elf):
         "sha256_k_locations": k_hits,
         "sha256_iv_present_le": bool(iv_hits),
         "sha256_iv_locations": iv_hits,
+        "sha256_k_present_be": bool(k_be_hits),
+        "sha256_k_be_locations": k_be_hits,
+        "sha256_iv_present_be": bool(iv_be_hits),
+        "sha256_iv_be_locations": iv_be_hits,
         "note": "string values emitted only for JNI signatures; "
                 "all other strings are category counts",
     }
@@ -686,6 +730,13 @@ def scan_jni_table(data, elf, strings_by_vaddr):
                   "pointers resolved via RELATIVE/ABS64 relocations; "
                   "name/signature must resolve to shaped strings and "
                   "fn must land in an executable segment",
+        "interpretation": "optional cross-check evidence only; 0 "
+                          "entries is the expected shape when the "
+                          "JNINativeMethod table is built dynamically "
+                          "inside JNI_OnLoad (CI 50062546064), and "
+                          "emulation no longer requires this scan -- "
+                          "it captures RegisterNatives from the "
+                          "dynsym JNI_OnLoad export instead",
     }
 
 
@@ -716,8 +767,12 @@ def _decode_add_imm(word):
 
 
 def _decode_ldr_unsigned(word):
-    """LDR (unsigned immediate) -> (rt, rn, byte_offset) or None."""
+    """LDR (unsigned immediate) -> (rt, rn, byte_offset) or None.
+    The opc field must be a load (01/10/11); opc=00 is STR, which
+    shares the rest of the encoding and must not count as a load."""
     if (word & 0x3B000000) != 0x39000000:
+        return None
+    if ((word >> 22) & 0x3) == 0:
         return None
     size = (word >> 30) & 0x3
     imm12 = (word >> 10) & 0xFFF
@@ -725,11 +780,43 @@ def _decode_ldr_unsigned(word):
 
 
 def _is_prologue(word):
+    if word is None:
+        return False
     if (word & 0xFFC07FFF) == 0xA9807BFD:      # stp x29,x30,[sp,#-n]!
+        return True
+    if (word & 0xFFC07FFF) == 0xA9007BFD:      # stp x29,x30,[sp,#n]
         return True
     if (word & 0xFF8003FF) == 0xD10003FF:      # sub sp, sp, #imm
         return True
+    if word == 0xD503233F:                     # paciasp
+        return True
+    if word in (0xD503241F, 0xD503245F, 0xD503249F):   # bti / bti c / j
+        return True
     return False
+
+
+def _decode_adr(word, pc):
+    """ADR Rd, label -> (rd, target_vaddr) or None."""
+    if (word & 0x9F000000) != 0x10000000:
+        return None
+    immlo = (word >> 29) & 0x3
+    immhi = (word >> 5) & 0x7FFFF
+    imm21 = (immhi << 2) | immlo
+    if imm21 & (1 << 20):
+        imm21 -= 1 << 21
+    return word & 0x1F, pc + imm21
+
+
+def _decode_branch26(word, pc):
+    """B / BL -> (is_call, target_vaddr) or None. Decoded from the
+    encoding, not capstone's op_str, so discovery does not depend
+    on immediate formatting."""
+    if (word & 0x7C000000) != 0x14000000:
+        return None
+    imm26 = word & 0x03FFFFFF
+    if imm26 & (1 << 25):
+        imm26 -= 1 << 26
+    return bool(word & 0x80000000), pc + (imm26 << 2)
 
 
 def capstone_census(data, elf, jni_entries, strings_by_vaddr,
@@ -768,15 +855,105 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
         blob = elf["_read_at_vaddr"](vaddr, 4)
         return struct.unpack("<I", blob)[0] if blob else None
 
+    # Seed set (fix round 2). The previous seed set -- static-table
+    # entries + STT_FUNC exports + .init_array -- found 1 function
+    # in CI 50062546064 because the table is built dynamically and
+    # most bodies are reachable only as fnPtrs / internal calls.
+    # Now: every defined dynsym function symbol, .init_array, the
+    # ELF entry, function-pointer relocations, any static-table
+    # entries, and a .text prologue sweep; recursive BL/tail-call
+    # discovery on top. Seed provenance is reported per function.
     seeds = {}
+    sym_sizes = {}
+
+    plt_sec = elf.get("section_by_name", {}).get(".plt")
+    plt_range = (plt_sec["addr"], plt_sec["addr"] + plt_sec["size"]) \
+        if plt_sec is not None else None
+
+    def add_seed(vaddr, label):
+        if vaddr and in_exec(vaddr) and vaddr not in plt \
+                and not (plt_range and plt_range[0] <= vaddr
+                         < plt_range[1]):
+            seeds.setdefault(vaddr, label)
+
     for entry in jni_entries:
-        seeds[entry["fn_vaddr"]] = f"jni:{entry['name']}"
-    for sym in elf.get("exports", []):
-        if sym["sym_type"] == 2 and sym["value"] and in_exec(sym["value"]):
-            seeds.setdefault(sym["value"], f"export:{sym['name']}")
+        add_seed(entry["fn_vaddr"], f"jni_static:{entry['name']}")
+    linker_symbols = {"_etext", "etext", "_edata", "edata", "_end",
+                      "end", "__bss_start", "__data_start",
+                      "data_start", "_init", "_fini"}
+    for sym in elf.get("symbols", []):
+        if sym["shndx"] == 0 or not sym["value"] \
+                or sym["name"] in linker_symbols:
+            continue
+        is_func = sym["sym_type"] in (2, 10)   # FUNC / GNU_IFUNC
+        is_jni_notype = sym["sym_type"] == 0 and (
+            sym["size"] > 0 or sym["name"] in ("JNI_OnLoad",
+                                               "JNI_OnUnload")
+            or sym["name"].startswith("Java_"))
+        if not (is_func or is_jni_notype):
+            continue
+        label = f"dynsym:{sym['name']}" \
+            if IDENT_RE.match(sym["name"] or "") \
+            else f"dynsym#{sym['index']}"
+        add_seed(sym["value"], label)
+        if sym["size"]:
+            sym_sizes[sym["value"]] = max(
+                sym_sizes.get(sym["value"], 0), sym["size"])
     for ptr in elf.get("init_array", []):
-        if in_exec(ptr):
-            seeds.setdefault(ptr, "init_array")
+        add_seed(ptr, "init_array")
+    add_seed((elf.get("header") or {}).get("entry_offset"), "elf_entry")
+    symbols = elf.get("symbols", [])
+    for rel in elf.get("relocations", []):
+        target = None
+        if rel["type"] == R_AARCH64_RELATIVE:
+            target = rel["addend"] & 0xFFFFFFFFFFFFFFFF
+        elif rel["type"] == R_AARCH64_ABS64:
+            sym = symbols[rel["sym_index"]] \
+                if 0 <= rel["sym_index"] < len(symbols) else None
+            if sym is not None and sym["shndx"] != 0:
+                target = sym["value"] + rel["addend"]
+        if target is not None:
+            add_seed(target, "reloc_fnptr")
+    # Prologue sweep: a prologue-shaped word at the start of .text
+    # or immediately after a ret / unconditional branch / padding
+    # word is a candidate body start (this is how fnPtr-only bodies
+    # such as dynamically registered JNI entries surface). Sweep
+    # candidates covered by another discovered body are pruned
+    # after the scan; the pruned count is reported.
+    sweep_ranges = []
+    text_sec = elf.get("section_by_name", {}).get(".text")
+    if text_sec is not None and text_sec["size"]:
+        sweep_ranges.append(
+            (text_sec["addr"], text_sec["addr"] + text_sec["size"]))
+    else:
+        sweep_ranges = list(exec_ranges)
+    sweep_candidates = []
+    for lo, hi in sweep_ranges:
+        vaddr = lo
+        prev_word = None
+        steps = 0
+        while vaddr + 4 <= hi and steps < 2000000:
+            steps += 1
+            word = word_at(vaddr)
+            if word is not None and _is_prologue(word) and (
+                    vaddr == lo or prev_word in (
+                        0xD65F03C0, 0xD65F0BFF, 0xD65F0FFF,  # ret variants
+                        0xD503201F)                           # nop
+                    or (prev_word is not None and prev_word < 0x10000)
+                    or (prev_word is not None
+                        and (prev_word & 0xFFE0001F) == 0xD4200000)
+                    or (prev_word is not None
+                        and (prev_word & 0xFC000000) == 0x14000000)):
+                if vaddr not in seeds and vaddr not in plt \
+                        and in_exec(vaddr):
+                    sweep_candidates.append(vaddr)
+                add_seed(vaddr, "prologue_sweep")
+            prev_word = word
+            vaddr += 4
+    seed_provenance = dict(collections.Counter(
+        label.split(":", 1)[0].split("#", 1)[0]
+        for label in seeds.values()).most_common())
+    sorted_seeds = sorted(seeds)
 
     functions = {}
     worklist = sorted(seeds)
@@ -789,7 +966,26 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
         file_off = elf["_vaddr_to_offset"](start)
         if file_off is None:
             continue
-        blob = data[file_off:file_off + 0x8000]
+        # Body bound: dynsym st_size when known, else the next seed,
+        # else the executable segment end (32 KiB hard cap). Without
+        # a bound, a body whose ret successor is not prologue-shaped
+        # swallows every following fnPtr-only body -- the CI
+        # 50062546064 functions=1 failure shape.
+        exec_end = next((hi for lo, hi in exec_ranges
+                         if lo <= start < hi), start + 0x8000)
+        bound_candidates = [(start + 0x8000, "size_cap_32k"),
+                            (exec_end, "exec_segment_end")]
+        if sym_sizes.get(start):
+            bound_candidates.append(
+                (start + sym_sizes[start], "dynsym_size"))
+        idx = bisect.bisect_right(sorted_seeds, start)
+        if idx < len(sorted_seeds):
+            bound_candidates.append(
+                (sorted_seeds[idx], "next_seed"))
+        bound_end, bound_kind = min(bound_candidates)
+        if bound_end <= start:
+            bound_end, bound_kind = start + 4, "minimum_4"
+        blob = data[file_off:file_off + (bound_end - start)]
         if not blob:
             continue
         rec = {
@@ -804,8 +1000,9 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
             "xref_classes": collections.Counter(),
             "xref_imports": set(), "arg_regs_read_early": set(),
             "end_vaddr": start, "truncated": False,
+            "bound_bytes": bound_end - start, "bound_kind": bound_kind,
         }
-        adrp_page = {}     # reg -> page vaddr (sequential approximation)
+        known_addr = {}    # reg -> known vaddr (ADRP page / ADR / ADD)
         callees = set()
         plt_callees = set()
         tail_candidates = set()
@@ -824,20 +1021,51 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
                     rec["arg_regs_read_early"].add(int(reg))
             adrp = _decode_adrp(word, insn.address)
             if adrp is not None:
-                adrp_page[adrp[0]] = adrp[1]
+                known_addr[adrp[0]] = adrp[1]
+                continue
+            adr = _decode_adr(word, insn.address)
+            if adr is not None:
+                known_addr[adr[0]] = adr[1]
+                _classify_xref(rec, adr[1], strings_by_vaddr, k_vaddrs,
+                               iv_vaddrs, got_import, writable_ranges)
                 continue
             add = _decode_add_imm(word)
-            if add is not None and add[1] in adrp_page:
-                target = adrp_page[add[1]] + add[2]
+            if add is not None and add[1] in known_addr:
+                target = known_addr[add[1]] + add[2]
                 _classify_xref(rec, target, strings_by_vaddr, k_vaddrs,
                                iv_vaddrs, got_import, writable_ranges)
-                if add[0] != add[1]:
-                    adrp_page.pop(add[0], None)
+                # The ADD result is itself a known address, so a
+                # following LDR [result, #0] / string use resolves.
+                known_addr[add[0]] = target
+            if (word & 0xFFE0FFE0) == 0xAA0003E0:
+                # mov Rd, Rm (ORR Rd, XZR, Rm): propagate known addr.
+                rd, rm = word & 0x1F, (word >> 16) & 0x1F
+                if rm in known_addr:
+                    known_addr[rd] = known_addr[rm]
+                else:
+                    known_addr.pop(rd, None)
+            if (word & 0xFF000000) == 0x58000000:
+                # LDR (literal, 64-bit): classify the pointed-to
+                # value (GOT slot / string / constant table shape).
+                imm19 = (word >> 5) & 0x7FFFF
+                if imm19 & (1 << 18):
+                    imm19 -= 1 << 19
+                literal_addr = insn.address + (imm19 << 2)
+                blob8 = elf["_read_at_vaddr"](literal_addr, 8)
+                rt = word & 0x1F
+                if blob8:
+                    ptr = struct.unpack("<Q", blob8)[0]
+                    _classify_xref(rec, ptr, strings_by_vaddr, k_vaddrs,
+                                   iv_vaddrs, got_import,
+                                   writable_ranges)
+                    known_addr[rt] = ptr
+                else:
+                    known_addr.pop(rt, None)
             ldr = _decode_ldr_unsigned(word)
             if ldr is not None:
                 rt, rn, offset = ldr
-                if rn in adrp_page:
-                    target = adrp_page[rn] + offset
+                if rn in known_addr:
+                    target = known_addr[rn] + offset
                     _classify_xref(rec, target, strings_by_vaddr,
                                    k_vaddrs, iv_vaddrs, got_import,
                                    writable_ranges)
@@ -849,16 +1077,14 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
                     slot_name = JNI_SLOTS[offset // 8]
                     slots = rec["jni_slot_load_candidates"]
                     slots[slot_name] = slots.get(slot_name, 0) + 1
-                adrp_page.pop(rt, None)
+                known_addr.pop(rt, None)
             if mnemonic in ("udf", "brk"):
                 # Padding / literal-pool boundary: stop the body here
                 # rather than interpreting data as instructions.
                 break
             if mnemonic == "bl":
-                try:
-                    target = int(insn.op_str.strip().lstrip("#"), 0)
-                except ValueError:
-                    target = None
+                branch = _decode_branch26(word, insn.address)
+                target = branch[1] if branch and branch[0] else None
                 if target is not None:
                     if target in plt:
                         plt_callees.add(plt[target])
@@ -875,19 +1101,18 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
                 rec["indirect_calls"] += 1
             elif mnemonic == "b":
                 rec["unconditional_branches"] += 1
-                try:
-                    target = int(insn.op_str.strip().lstrip("#"), 0)
-                except ValueError:
-                    target = None
+                branch = _decode_branch26(word, insn.address)
+                target = branch[1] if branch and not branch[0] else None
                 if target is not None and in_exec(target) \
                         and target not in plt \
-                        and not (start <= target < start + 0x8000
+                        and not (start <= target < bound_end
                                  and target <= insn.address):
                     # Forward/outward branch: possible tail call when
                     # the target looks like a function entry.
                     tail_word = word_at(target)
-                    if tail_word is not None and _is_prologue(tail_word) \
-                            and target != start:
+                    if target != start and (target in seeds or (
+                            tail_word is not None
+                            and _is_prologue(tail_word))):
                         tail_candidates.add(target)
                         if target not in functions \
                                 and target not in queued:
@@ -908,7 +1133,7 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
                 nxt_word = word_at(nxt)
                 if nxt in seeds or nxt_word is None \
                         or nxt_word in (0x00000000, 0xD503201F) \
-                        or (nxt_word & 0xFFFFF01F) == 0xD4200000 \
+                        or (nxt_word & 0xFFE0001F) == 0xD4200000 \
                         or _is_prologue(nxt_word):
                     break
             elif mnemonic in ("cmp", "cmn", "tst", "subs", "ands"):
@@ -942,6 +1167,32 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
         rec["saw_return"] = seen_ret
         functions[start] = rec
 
+    # Prune prologue-sweep candidates that lie strictly inside
+    # another discovered body and are nobody's call/tail target:
+    # those are internal blocks, not functions. A sweep candidate
+    # that IS a BL/tail target is kept and relabelled.
+    called_targets = set()
+    for rec in functions.values():
+        called_targets.update(rec["direct_callees"])
+        called_targets.update(rec["tail_call_candidates"])
+    sweep_pruned = []
+    for start in sorted(functions):
+        rec = functions[start]
+        if rec["seed"] != "prologue_sweep":
+            continue
+        if start in called_targets:
+            rec["seed"] = "bl_or_tail_target"
+            continue
+        covered = any(
+            other_start < start < other["end_vaddr"]
+            for other_start, other in functions.items()
+            if other_start != start
+            and other["seed"] != "prologue_sweep")
+        if covered:
+            sweep_pruned.append(start)
+    for start in sweep_pruned:
+        del functions[start]
+
     # Role scoring (inference, labelled): SHA-256 core candidate,
     # compare candidate, JNI entry, registration.
     jni_fn = {e["fn_vaddr"]: e["name"] for e in jni_entries}
@@ -949,10 +1200,11 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
         roles = []
         if start in jni_fn:
             roles.append({"role": "jni_entry", "confidence": "high",
-                          "basis": f"JNINativeMethod table: {jni_fn[start]}"})
-        if rec["seed"].startswith("export:JNI_OnLoad"):
+                          "basis": "static JNINativeMethod table: "
+                                   f"{jni_fn[start]}"})
+        if rec["seed"] in ("dynsym:JNI_OnLoad", "export:JNI_OnLoad"):
             roles.append({"role": "registration", "confidence": "high",
-                          "basis": "JNI_OnLoad export"})
+                          "basis": "JNI_OnLoad dynsym export"})
         hash_score = 0
         basis = []
         if rec["xref_classes"].get("sha256_k_table"):
@@ -998,10 +1250,24 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
         "capstone_pin": CAPSTONE_PIN,
         "function_count_discovered": len(functions),
         "expected_function_count_round4": EXPECTED_FUNCTION_COUNT_ARM64,
+        "function_count_delta_vs_round4": (
+            len(functions) - EXPECTED_FUNCTION_COUNT_ARM64),
         "function_count_verdict": (
             "match" if len(functions) == EXPECTED_FUNCTION_COUNT_ARM64
             else "differs (discovery is heuristic: tail calls, "
-                 "PLT/thunk and shared-body shapes move the count)"),
+                 "PLT/thunk, shared-body and sweep shapes move the "
+                 "count; Ghidra's 22 may include bodies this census "
+                 "merges or exclude thunks it splits -- the delta "
+                 "and seed provenance below are the honest record, "
+                 "not a forced match)"),
+        "seed_provenance_counts": seed_provenance,
+        "seed_count": len(seeds),
+        "prologue_sweep_candidates": len(sweep_candidates),
+        "prologue_sweep_pruned_covered": len(sweep_pruned),
+        "prologue_sweep_pruned_vaddrs": sweep_pruned[:MAX_LIST],
+        "discovered_seed_counts": dict(collections.Counter(
+            rec["seed"].split(":", 1)[0].split("#", 1)[0]
+            for rec in functions.values()).most_common()),
         "total_instructions_scanned": total_insns,
         "call_graph": {
             "nodes": len(functions),
@@ -1021,7 +1287,8 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
                 "ror_extr_count", "imm64_compare_or_add",
                 "jni_slot_load_candidates", "xref_classes",
                 "xref_imports", "arg_regs_read_early", "roles",
-                "hash_core_score", "truncated")}
+                "hash_core_score", "truncated", "bound_bytes",
+                "bound_kind", "saw_return")}
             for _start, rec in sorted(functions.items())][:MAX_LIST],
         "hash_core_candidates": [
             {"start_vaddr": start, "score": rec["hash_core_score"],
@@ -1031,11 +1298,25 @@ def capstone_census(data, elf, jni_entries, strings_by_vaddr,
                 functions.items(),
                 key=lambda kv: -kv[1]["hash_core_score"])
             if rec["hash_core_score"] >= 4],
-        "method": "recursive discovery from JNI table / exports / "
-                  ".init_array / BL targets / prologue-shaped tail "
-                  "calls; sequential ADRP tracking (approximate "
-                  "across branches); vtable-slot loads are "
-                  "candidates, not proof",
+        "hash_core_below_threshold_top": [
+            {"start_vaddr": start, "score": rec["hash_core_score"],
+             "size_bytes_approx": rec["size_bytes_approx"],
+             "seed": rec["seed"],
+             "xref_classes": rec["xref_classes"]}
+            for start, rec in sorted(
+                functions.items(),
+                key=lambda kv: -kv[1]["hash_core_score"])
+            if 0 < rec["hash_core_score"] < 4][:5],
+        "method": "seeded from all defined dynsym function symbols "
+                  "+ .init_array + ELF entry + function-pointer "
+                  "relocations + static-table entries + .text "
+                  "prologue sweep (covered candidates pruned), "
+                  "then recursive BL / tail-call targets decoded "
+                  "from instruction encodings; bodies bounded by "
+                  "dynsym size / next seed / segment end; "
+                  "sequential ADRP/ADR/LDR-literal tracking "
+                  "(approximate across branches); vtable-slot "
+                  "loads are candidates, not proof",
     }
     return summary, functions
 
@@ -1108,6 +1389,14 @@ class _Harness:
         self.unhandled_jni_slots = collections.Counter()
         self.unhandled_imports = collections.Counter()
         self.registered = []         # captured RegisterNatives entries
+        self.registration_calls = []  # per-RegisterNatives-call shape
+        self.last_call_diag = {}
+        self.exec_ranges = [(s["vaddr"], s["vaddr"] + s["memsz"])
+                            for s in elf.get("load_segments", [])
+                            if s["flags"] & PF_X]
+        self.image_end_vaddr = max(
+            (s["vaddr"] + s["memsz"]
+             for s in elf.get("load_segments", [])), default=0)
         self.global_write_addrs = set()
         self.invalid_mem = []
         self.aborted = None
@@ -1195,6 +1484,21 @@ class _Harness:
         self.uc.mem_map(ENV_BASE, 0x4000, prot_all)
         self.uc.mem_map(HEAP_BASE, HEAP_SIZE, prot_all)
         self.uc.mem_map(STACK_BASE, STACK_SIZE, prot_all)
+        # Synthetic TLS page: arm64 Android code commonly loads the
+        # stack canary from TPIDR_EL0+40; with TPIDR_EL0=0 that is a
+        # null-page fault before any logic runs. A fixed nonzero
+        # canary word makes prologue/epilogue checks self-consistent.
+        self.uc.mem_map(TLS_BASE, 0x1000, prot_all)
+        self.uc.mem_write(TLS_BASE + 40,
+                          struct.pack("<Q", 0x5A5A5A5A5A5A5A00))
+        for reg_name in ("UC_ARM64_REG_TPIDR_EL0",
+                         "UC_ARM64_REG_TPIDRRO_EL0"):
+            try:
+                from unicorn import arm64_const
+                self.uc.reg_write(getattr(arm64_const, reg_name),
+                                  TLS_BASE)
+            except Exception:
+                pass
         # JNIEnv: env_ptr -> vtable; vtable[slot] -> slot stub.
         self.env_ptr = ENV_BASE
         self.vtable_ptr = ENV_BASE + 0x1000
@@ -1280,6 +1584,31 @@ class _Harness:
             status = f"aborted:{self.aborted}"
         elif status == "returned" and pc != SENTINEL:
             status = "cap_or_timeout"
+        # Fault-shape diagnostics: where execution stopped, as an
+        # image offset or a region class -- never a raw host value.
+        if pc == SENTINEL:
+            pc_class, pc_offset = "sentinel_return", None
+        elif BIAS <= pc < BIAS + max(self.image_end_vaddr, 0x10000):
+            pc_class, pc_offset = "image", pc - BIAS
+        elif STUB_BASE <= pc < STUB_BASE + 0x3000:
+            pc_class, pc_offset = "jni_or_import_stub", None
+        elif ENV_BASE <= pc < ENV_BASE + 0x4000:
+            pc_class, pc_offset = "fake_env", None
+        elif HEAP_BASE <= pc < HEAP_BASE + HEAP_SIZE:
+            pc_class, pc_offset = "heap", None
+        elif STACK_BASE <= pc < STACK_BASE + STACK_SIZE:
+            pc_class, pc_offset = "stack", None
+        elif pc < 0x10000:
+            pc_class, pc_offset = "null_page", None
+        else:
+            pc_class, pc_offset = "other", None
+        self.last_call_diag = {
+            "entry_vaddr": vaddr,
+            "status": status,
+            "pc_class": pc_class,
+            "pc_image_offset": pc_offset,
+            "events_so_far": len(self.events),
+        }
         return status, self.uc.reg_read(self._reg_x0)
 
     # -- hooks -----------------------------------------------------------
@@ -1371,22 +1700,82 @@ class _Harness:
             else:
                 category = f"other_len_{len(descriptor)}"
             self.events.append(f"findclass:{category}")
-            return self.new_obj("class", category)
+            # Class-name SHAPE only: category + lengths, never the
+            # descriptor text itself.
+            segments = descriptor.split("/") if descriptor else []
+            shape = {
+                "category": category,
+                "descriptor_length": len(descriptor),
+                "segment_count": len(segments),
+                "last_segment_length": len(segments[-1])
+                if segments else 0,
+            }
+            return self.new_obj("class", category,
+                                descriptor_shape=shape)
         if name == "RegisterNatives":
-            table, count = args[2], min(args[3], 64)
+            # The capture this whole leg now depends on: the table
+            # may be stack-built inside JNI_OnLoad, so read it here,
+            # at registration time, from emulated memory. Per-entry
+            # faults are recorded as shape, never raised.
+            cls_obj = self.objects.get(args[1])
+            class_shape = (cls_obj or {}).get("descriptor_shape") or {
+                "category": "unknown_handle"}
+            table, raw_count = args[2], args[3]
+            count_negative = raw_count > 0x7FFFFFFF
+            count = 0 if count_negative else min(raw_count, 64)
+            call_record = {
+                "class_shape": class_shape,
+                "count_arg": ("negative" if count_negative else
+                              raw_count if raw_count <= 100000
+                              else "large"),
+                "count_truncated_to_64": bool(
+                    not count_negative and raw_count > 64),
+                "table_ptr_class": (
+                    "null" if not table else
+                    "stack" if STACK_BASE <= table
+                    < STACK_BASE + STACK_SIZE else
+                    "image" if BIAS <= table
+                    < BIAS + max(self.image_end_vaddr, 0x10000) else
+                    "heap" if HEAP_BASE <= table
+                    < HEAP_BASE + HEAP_SIZE else "other"),
+                "entries_captured": 0,
+                "entry_read_errors": 0,
+            }
             for i in range(count):
-                blob = bytes(self.uc.mem_read(table + i * 24, 24))
+                try:
+                    blob = bytes(self.uc.mem_read(table + i * 24, 24))
+                except Exception:
+                    call_record["entry_read_errors"] += 1
+                    continue
                 name_ptr, sig_ptr, fn_ptr = struct.unpack("<QQQ", blob)
                 method = self.read_cstr(name_ptr, cap=96)
                 sig = self.read_cstr(sig_ptr, cap=256)
+                fn_offset = fn_ptr - BIAS \
+                    if BIAS <= fn_ptr \
+                    < BIAS + max(self.image_end_vaddr, 0x10000) else None
+                if not fn_ptr:
+                    fn_class = "null"
+                elif fn_offset is None:
+                    fn_class = "outside_image"
+                elif any(lo <= fn_offset < hi
+                         for lo, hi in self.exec_ranges):
+                    fn_class = "image_exec"
+                else:
+                    fn_class = "image_other"
                 self.registered.append({
                     "name": method if METHOD_NAME_RE.match(method or "")
                     else "{opaque-name}",
                     "signature": sig if JNI_SIGNATURE_RE.match(sig or "")
                     else "{opaque-signature}",
-                    "fn_offset": fn_ptr - BIAS
-                    if BIAS <= fn_ptr < BIAS + 0x1000000 else None,
+                    "fn_offset": fn_offset,
+                    "fn_ptr_class": fn_class,
+                    "class_shape": class_shape,
                 })
+                call_record["entries_captured"] += 1
+            self.registration_calls.append(call_record)
+            self.events.append(
+                f"register_natives:count_{call_record['entries_captured']}"
+                f":{class_shape.get('category')}")
             return 0
         if name == "GetJavaVM":
             if args[1]:
@@ -1421,7 +1810,9 @@ class _Harness:
         if name == "IsSameObject":
             return 1 if args[1] == args[2] else 0
         if name == "GetObjectClass":
-            return self.new_obj("class", "object_class")
+            return self.new_obj(
+                "class", "object_class",
+                descriptor_shape={"category": "object_class"})
         if name == "AllocObject":
             return self.new_obj("object", bytearray())
         if name == "NewObject":
@@ -1686,37 +2077,212 @@ def _synthetic_string(length):
     return ("synthetic-input-" * 8)[:length]
 
 
-def _run_instance(data, elf, jni_entries, functions, entry_name,
-                  make_args, instruction_cap, run_timeout_ms,
-                  second_call=False):
-    """Fresh instance: init_array -> JNI_OnLoad -> entry (x2 when
-    second_call). Returns a shape record; '_output_bytes' is internal
-    (equality checks by the caller) and stripped before output."""
-    harness = _Harness(data, elf, jni_entries, functions,
-                       instruction_cap, run_timeout_ms)
-    record = {"entry": entry_name, "lifecycle": {}}
+def _jni_onload_symbol(elf):
+    """JNI_OnLoad from .dynsym (any bind/type): the emulation entry
+    point. The static table is not required and not consulted."""
+    for sym in elf.get("symbols", []):
+        if sym["name"] == "JNI_OnLoad" and sym["shndx"] != 0 \
+                and sym["value"]:
+            return sym
+    return None
+
+
+def _normalize_entries(captured, static_entries):
+    """Callable entry list: RegisterNatives capture first (the
+    dynamic-table path), static-table entries only as a labelled
+    fallback for names capture missed."""
+    merged = {}
+    for entry in captured or []:
+        if entry.get("fn_ptr_class") == "image_exec" \
+                and entry.get("fn_offset") is not None:
+            merged.setdefault(entry["name"], {
+                "name": entry["name"],
+                "signature": entry.get("signature"),
+                "fn_vaddr": entry["fn_offset"],
+                "source": "register_natives_capture",
+                "class_shape": entry.get("class_shape"),
+            })
+    for entry in static_entries or []:
+        merged.setdefault(entry["name"], {
+            "name": entry["name"],
+            "signature": entry.get("signature"),
+            "fn_vaddr": entry["fn_vaddr"],
+            "source": "static_table_fallback",
+            "class_shape": None,
+        })
+    return [merged[name] for name in sorted(merged)]
+
+
+def _expected_jni_check(entries):
+    """d/e/f expectation check against a captured/static entry list
+    (raw captured dicts with fn_offset, or normalized entries)."""
+    by_name = {}
+    for entry in entries or []:
+        by_name.setdefault(entry.get("name"), entry)
+    check = {}
+    for name, sig in sorted(EXPECTED_JNI.items()):
+        found = by_name.get(name)
+        check[name] = {
+            "expected_signature": sig,
+            "found": bool(found),
+            "observed_signature": found.get("signature")
+            if found else None,
+            "fn_offset": (found.get("fn_offset",
+                                    found.get("fn_vaddr"))
+                          if found else None),
+            "verdict": ("match" if found
+                        and found.get("signature") == sig
+                        else "mismatch" if found else "not_captured"),
+        }
+    return check
+
+
+def _fault_shape(status, harness):
+    """Fault shape for a non-returned lifecycle/entry call: status
+    class, where execution stopped, invalid-memory shapes, and how
+    much phase evidence was captured before the fault."""
+    if status == "returned":
+        return None
+    if status.startswith("fault:"):
+        kind = "unicorn_fault"
+        detail = status[len("fault:"):][:200]
+    elif status.startswith("aborted:"):
+        kind = "aborted_by_import"
+        detail = status[len("aborted:"):]
+    elif status == "cap_or_timeout":
+        kind = "instruction_cap_or_timeout"
+        detail = None
+    else:
+        kind, detail = status, None
+    return {
+        "kind": kind,
+        "detail": detail,
+        "pc_class": harness.last_call_diag.get("pc_class"),
+        "pc_image_offset": harness.last_call_diag.get("pc_image_offset"),
+        "invalid_mem": list(harness.invalid_mem),
+        "events_captured_before_fault": len(harness.events),
+        "registered_captured_before_fault": len(harness.registered),
+        "exception_pending": harness.exception_pending,
+    }
+
+
+def _run_lifecycle(harness, elf):
+    """init_array -> JNI_OnLoad (dynsym export) on one harness.
+    Returns the lifecycle record; captured registrations stay on
+    the harness. Faults are recorded with partial phases, never
+    raised, and never block using entries captured before them."""
+    lifecycle = {}
     init_statuses = []
     for ptr in elf.get("init_array", []):
+        if not ptr or ptr > max(harness.image_end_vaddr, 0x10000):
+            init_statuses.append("skipped_outside_image")
+            continue
         status, _x0 = harness.call(ptr, [0, 0, 0])
         init_statuses.append(status)
-    record["lifecycle"]["init_array_statuses"] = init_statuses
-    onload = next((s for s in elf.get("exports", [])
-                   if s["name"] == "JNI_OnLoad" and s["value"]), None)
+    lifecycle["init_array_statuses"] = init_statuses
+    onload = _jni_onload_symbol(elf)
+    events_before = len(harness.events)
     if onload is not None:
         status, x0 = harness.call(onload["value"],
                                   [harness.vm_ptr, 0])
-        record["lifecycle"]["jni_onload"] = {
+        lifecycle["jni_onload"] = {
             "status": status,
+            "export_vaddr": onload["value"],
             "return_value": x0 if x0 <= 0x100000 else "large",
+            "fault_shape": _fault_shape(status, harness),
+            "phase_sequence": _compressed_phases(
+                harness.events[events_before:]),
             "registered_captured": list(harness.registered),
+            "registration_calls": list(harness.registration_calls),
         }
     else:
-        record["lifecycle"]["jni_onload"] = {"status": "no_export"}
-    entry = next((e for e in jni_entries if e["name"] == entry_name),
-                 None)
+        lifecycle["jni_onload"] = {
+            "status": "no_export",
+            "fault_shape": None,
+            "phase_sequence": [],
+            "registered_captured": [],
+            "registration_calls": [],
+        }
+    lifecycle["phase_sequence_total"] = _compressed_phases(
+        harness.events)
+    return lifecycle
+
+
+def _discover_registration(data, elf, functions, instruction_cap,
+                           run_timeout_ms):
+    """One fresh instance, lifecycle only: prove (or refute) that
+    JNI_OnLoad registers d/e/f dynamically, before the matrix."""
+    harness = _Harness(data, elf, [], functions,
+                       instruction_cap, run_timeout_ms)
+    lifecycle = _run_lifecycle(harness, elf)
+    onload = lifecycle["jni_onload"]
+    record = {
+        "method": "dynsym JNI_OnLoad export -> fake JavaVM/JNIEnv "
+                  "-> RegisterNatives capture; static table not "
+                  "required",
+        "jni_onload_status": onload["status"],
+        "jni_onload_return_value": onload.get("return_value"),
+        "fault_shape": onload.get("fault_shape"),
+        "partial_phase_sequence": onload.get("phase_sequence"),
+        "init_array_statuses": lifecycle["init_array_statuses"],
+        "registration_calls": onload.get("registration_calls"),
+        "registered_captured": onload.get("registered_captured"),
+        "expected_jni_check": _expected_jni_check(
+            onload.get("registered_captured")),
+        "jni_slot_counts": dict(harness.jni_slot_counts.most_common()),
+        "import_counts": dict(harness.import_counts.most_common()),
+        "unhandled_jni_slots": dict(
+            harness.unhandled_jni_slots.most_common()),
+        "unhandled_imports": dict(
+            harness.unhandled_imports.most_common()),
+        "invalid_mem": harness.invalid_mem,
+        "exception_pending_at_end": harness.exception_pending,
+    }
+    return record, list(harness.registered)
+
+
+def _run_instance(data, elf, jni_entries, functions, entry_name,
+                  make_args, instruction_cap, run_timeout_ms,
+                  second_call=False):
+    """Fresh instance: init_array -> JNI_OnLoad (RegisterNatives
+    capture re-derived in THIS instance) -> captured entry (x2 when
+    second_call). jni_entries is the normalized fallback list from
+    the discovery instance / static table, used only for a name
+    this instance's capture missed. Returns a shape record;
+    '_output_bytes' is internal (equality checks by the caller)
+    and stripped before output."""
+    harness = _Harness(data, elf, jni_entries, functions,
+                       instruction_cap, run_timeout_ms)
+    record = {"entry": entry_name}
+    record["lifecycle"] = _run_lifecycle(harness, elf)
+    onload_status = record["lifecycle"]["jni_onload"]["status"]
+    captured_here = _normalize_entries(harness.registered, [])
+    entry = next((e for e in captured_here
+                  if e["name"] == entry_name), None)
     if entry is None:
-        record["status"] = "entry_not_in_table"
+        entry = next((e for e in jni_entries
+                      if e["name"] == entry_name), None)
+    if entry is None:
+        record["status"] = "entry_not_captured"
+        record["entry_source"] = None
+        record["jni_slot_counts"] = dict(
+            harness.jni_slot_counts.most_common())
+        record["import_counts"] = dict(
+            harness.import_counts.most_common())
+        record["unhandled_jni_slots"] = dict(
+            harness.unhandled_jni_slots.most_common())
+        record["unhandled_imports"] = dict(
+            harness.unhandled_imports.most_common())
+        record["global_write_distinct_addrs_total"] = len(
+            harness.global_write_addrs)
+        record["invalid_mem"] = harness.invalid_mem
+        record["exception_pending_at_end"] = harness.exception_pending
         return record
+    record["entry_source"] = entry.get("source")
+    record["entry_fn_vaddr"] = entry["fn_vaddr"]
+    record["entry_signature"] = entry.get("signature")
+    record["entry_call_after_onload_fault"] = bool(
+        onload_status not in ("returned", "no_export"))
     calls = []
     for call_index in range(2 if second_call else 1):
         arg_values, input_shape = make_args(harness)
@@ -1727,6 +2293,7 @@ def _run_instance(data, elf, jni_entries, functions, entry_name,
             "call_index": call_index,
             "input_shape": input_shape,
             "status": status,
+            "fault_shape": _fault_shape(status, harness),
             "return_raw_small": x0 if x0 <= 0x100000 else "large",
             "phase_sequence": _compressed_phases(
                 harness.events[events_before:]),
@@ -1780,7 +2347,7 @@ def emulation_leg(data, elf, jni_table, functions, capstone_summary,
                     "workflow to enable synthetic emulation",
         }
     version = getattr(unicorn, "__version__", "unknown")
-    jni_entries = jni_table.get("entries", [])
+    static_entries = jni_table.get("entries", [])
     out = {
         "status": "ok",
         "unicorn_version": version,
@@ -1791,11 +2358,53 @@ def emulation_leg(data, elf, jni_table, functions, capstone_summary,
         "input_policy": "fixed synthetic matrix only; no adaptive "
                         "search; d() output never emitted, hashed, "
                         "or fed into f(); no real app data",
+        "static_table_entry_count": len(static_entries),
+        "static_table_note": "optional cross-check only; a dynamic "
+                             "table built in JNI_OnLoad yields 0 "
+                             "static entries and emulation proceeds "
+                             "from RegisterNatives capture regardless",
         "runs": {},
     }
+    # Registration discovery FIRST, from the dynsym JNI_OnLoad
+    # export -- this replaces the old static-table gate that made
+    # CI 50062546064 emulation_infeasible_no_table.
+    if time.time() < deadline:
+        discovery, captured = _discover_registration(
+            data, elf, functions, instruction_cap, run_timeout_ms)
+    else:
+        discovery, captured = {
+            "jni_onload_status": "deadline_before_discovery",
+            "registered_captured": [],
+            "expected_jni_check": _expected_jni_check([]),
+        }, []
+    out["registration_discovery"] = discovery
+    jni_entries = _normalize_entries(captured, static_entries)
+    out["entry_resolution"] = {
+        name: next(({"source": e["source"],
+                     "fn_vaddr": e["fn_vaddr"],
+                     "signature": e["signature"],
+                     "class_shape": e.get("class_shape")}
+                    for e in jni_entries if e["name"] == name),
+                   {"source": None, "verdict": "not_captured"})
+        for name in sorted(EXPECTED_JNI)}
     if not jni_entries:
-        out["status"] = "no_jni_table_entries"
-        out["verdict"] = "emulation_infeasible_no_table"
+        onload_status = discovery.get("jni_onload_status")
+        out["status"] = "no_registration_captured"
+        out["verdict"] = (
+            "emulation_infeasible_no_onload_or_table"
+            if onload_status == "no_export"
+            else "emulation_infeasible_no_registration_captured")
+        out["blockers"] = [
+            "JNI_OnLoad emulation captured no RegisterNatives "
+            "entries and the static table scan found none; fault "
+            "shape + partial phases are in registration_discovery",
+            "fake JNIEnv: unhandled slots return neutral values; "
+            "a registration path depending on real Java return "
+            "values diverges (counts in registration_discovery)",
+        ]
+        out["hash_core_direct"] = _hash_core_direct(
+            data, elf, jni_entries, functions, capstone_summary,
+            instruction_cap, run_timeout_ms, deadline)
         return out
 
     def args_d(harness):
@@ -1979,8 +2588,12 @@ def emulation_leg(data, elf, jni_table, functions, capstone_summary,
     out["verdict"] = (
         "emulation_shape_established" if completed == total and total
         else "emulation_partial" if completed
-        else "emulation_infeasible")
+        else "emulation_infeasible_entry_calls_faulted")
     out["blockers"] = [
+        "registration is captured from JNI_OnLoad emulation; if "
+        "JNI_OnLoad faulted after registering, entry calls are "
+        "labelled entry_call_after_onload_fault and the fault "
+        "shape + partial phases are in registration_discovery",
         "fake JNIEnv: Call*Method/Get*Field and other unhandled "
         "slots return neutral values (counts recorded per run); "
         "any path depending on real Java return values diverges",
@@ -2018,7 +2631,8 @@ def _hash_core_direct(data, elf, jni_entries, functions,
         harness = _Harness(data, elf, jni_entries, functions,
                            instruction_cap, run_timeout_ms)
         for ptr in elf.get("init_array", []):
-            harness.call(ptr, [0, 0, 0])
+            if ptr and ptr <= max(harness.image_end_vaddr, 0x10000):
+                harness.call(ptr, [0, 0, 0])
         return harness
 
     iv = bytes.fromhex(
@@ -2119,6 +2733,7 @@ def render_md(doc):
     table = sections.get("jni_table") or {}
     census = sections.get("capstone_census") or {}
     emu = sections.get("emulation") or {}
+    discovery = emu.get("registration_discovery") or {}
     lines = [
         "# Cricfy RE round 5 -- slice C native emulation shape",
         "",
@@ -2128,12 +2743,23 @@ def render_md(doc):
         f"`{elf.get('sha256_prefix16')}`)",
         f"- Imports ({elf.get('import_count')}): "
         f"{', '.join(elf.get('import_names') or [])}",
-        f"- JNI table entries re-derived: {table.get('entry_count')} "
+        f"- Static JNI table entries re-derived (optional evidence; "
+        f"0 expected for a dynamic table): {table.get('entry_count')} "
         f"(runs: {table.get('table_runs')})",
-        f"- Expected JNI check: {table.get('expected_jni_check')}",
+        f"- Registration discovery (dynsym JNI_OnLoad -> "
+        f"RegisterNatives capture): status "
+        f"{discovery.get('jni_onload_status')}, captured "
+        f"{discovery.get('registered_captured')}, expected check "
+        f"{discovery.get('expected_jni_check')}, fault shape "
+        f"{discovery.get('fault_shape')}",
+        f"- Entry resolution: {emu.get('entry_resolution')}",
         f"- Capstone census: {census.get('status')}, functions "
         f"{census.get('function_count_discovered')} "
-        f"({census.get('function_count_verdict')}), hash-core "
+        f"(delta vs round-4 22: "
+        f"{census.get('function_count_delta_vs_round4')}, "
+        f"{census.get('function_count_verdict')}), seed provenance "
+        f"{census.get('seed_provenance_counts')}, sweep pruned "
+        f"{census.get('prologue_sweep_pruned_covered')}, hash-core "
         f"candidates {census.get('hash_core_candidates')}",
         f"- Emulation: {emu.get('status')}, verdict "
         f"`{emu.get('verdict')}`, completion {emu.get('completion')}",
@@ -2252,9 +2878,11 @@ def main(argv=None):
         holder["strings_by_vaddr"] = by_vaddr
         holder["k_vaddrs"] = [h["vaddr"] for h in
                               summary["sha256_k_locations"]
+                              + summary.get("sha256_k_be_locations", [])
                               if h["vaddr"] is not None]
         holder["iv_vaddrs"] = [h["vaddr"] for h in
                                summary["sha256_iv_locations"]
+                               + summary.get("sha256_iv_be_locations", [])
                                if h["vaddr"] is not None]
         return summary
 
@@ -2311,19 +2939,27 @@ def main(argv=None):
             "verdict": ("match" if "__stack_chk_fail"
                         not in elf.get("import_names", []) else "differs")})
         emu = sections.get("emulation") or {}
-        onload = ((emu.get("runs") or {}).get("d_fresh_1") or {}) \
-            .get("lifecycle", {}).get("jni_onload", {})
+        discovery = emu.get("registration_discovery") or {}
         captured = {(e.get("name"), e.get("signature"))
-                    for e in onload.get("registered_captured") or []}
+                    for e in discovery.get("registered_captured") or []}
         static_entries = {(e["name"], e["signature"]) for e in
                           (holder.get("jni_table") or {}).get(
                               "entries", [])}
+        expected_entries = {(name, sig) for name, sig
+                            in EXPECTED_JNI.items()}
         checks.append({
-            "check": "RegisterNatives capture vs static table scan",
-            "expected_round4": "same name/signature set",
+            "check": "RegisterNatives capture from JNI_OnLoad vs "
+                     "expected d/e/f (static table optional)",
+            "expected_round4": "captured set contains d/e/f with "
+                               "expected signatures; static scan "
+                               "may be empty for a dynamic table",
             "observed": {"captured": sorted(captured),
-                         "static": sorted(static_entries)},
-            "verdict": ("match" if captured and captured == static_entries
+                         "static": sorted(static_entries),
+                         "jni_onload_status": discovery.get(
+                             "jni_onload_status"),
+                         "entry_resolution": emu.get(
+                             "entry_resolution")},
+            "verdict": ("match" if expected_entries <= captured
                         else "differs_or_not_captured")})
         return {"checks": checks}
 
@@ -2333,7 +2969,7 @@ def main(argv=None):
     census = sections.get("capstone_census") or {}
     if emu.get("verdict") == "emulation_shape_established":
         verdict = "emulation_shape_established"
-    elif emu.get("verdict") == "emulation_partial":
+    elif str(emu.get("verdict") or "").startswith("emulation_partial"):
         verdict = "emulation_partial_symbolic_complete" \
             if census.get("status") == "ok" else "emulation_partial"
     elif census.get("status") == "ok":

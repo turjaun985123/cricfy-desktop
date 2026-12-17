@@ -91,6 +91,11 @@ download + `re/jadx_run.py` decompile. Add:
 
 ### native5
 
+(Fix round 2 below supersedes the `jni_table` gating and the
+emulation lifecycle described here: emulation now starts from
+the dynsym JNI_OnLoad export and RegisterNatives capture, and
+the static table is optional evidence.)
+
 - `elf`: segments/sections/imports/exports/relocations of the
   arm64 profile library, re-derived (imports expected: 5 libc).
 - `jni_table`: JNINativeMethod triples found by stride-24 scan of
@@ -196,6 +201,92 @@ download + `re/jadx_run.py` decompile. Add:
   `special_verdicts.bundled_exoplayer2` at medium, attributed
   to the Mintegral-bundled player, and the Media3 fingerprint
   counts app classes only.
+
+## Fix round 2 (after CI 50062546064)
+
+CI 50062546064 static job succeeded but native5 verdict was
+`emulation_infeasible_no_table`: the static JNINativeMethod scan
+re-derived 0 entries, d/e/f `not_found`, capstone functions=1,
+hash-core candidates []. Round-3/4 Ghidra had already proved
+`libdatastore_profile.so` (arm64, 7,952 B) registers
+d()->byte[], e()->int, f(byte[],String,String,int)->boolean via a
+RegisterNatives candidate, with 22 functions and memset/strlen-
+family imports. Conclusion: the table is built dynamically
+(stack/relocated/constructed inside JNI_OnLoad), not stored as a
+static stride-24 table, and the old seed set (static table +
+STT_FUNC exports + .init_array, unbounded bodies) collapsed to
+one swallowed body. Changes in `re/native5.py` only (this notes
+file aside; no workflow change needed -- same pins and steps):
+
+- **Emulation no longer requires a static table.** The
+  `no_jni_table_entries` / `emulation_infeasible_no_table` gate
+  is gone. A registration-discovery instance runs first:
+  .init_array -> dynsym `JNI_OnLoad` export -> fake JavaVM/JNIEnv
+  -> RegisterNatives capture (class-name shape = category +
+  descriptor/segment lengths, never the descriptor text; method
+  names/signatures; fnPtr offset + class
+  image_exec/image_other/outside_image/null; per-call count arg,
+  table-pointer class stack/image/heap, per-entry read errors).
+  Captured d/e/f are then called with the same fixed synthetic
+  matrix (lengths/determinism only; d() bytes never emitted,
+  hashed, or fed to f()). Every matrix instance re-runs
+  JNI_OnLoad and re-captures in-instance; a static-table entry
+  is only a labelled `static_table_fallback` for a name capture
+  missed. The static scan remains as optional cross-check
+  evidence with an `interpretation` field stating 0 is the
+  expected dynamic-table shape.
+- **Fault path is evidence, not a dead end.** If JNI_OnLoad
+  faults/caps/aborts, `registration_discovery.fault_shape`
+  records kind, Unicorn detail, PC class/image offset,
+  invalid-memory shapes, and counts captured before the fault,
+  plus `partial_phase_sequence`; entries captured before the
+  fault are still called, labelled
+  `entry_call_after_onload_fault`. New verdicts:
+  `emulation_infeasible_no_registration_captured`,
+  `emulation_infeasible_no_onload_or_table`,
+  `emulation_infeasible_entry_calls_faulted` (replacing the
+  generic/no-table names). A synthetic TLS page
+  (TPIDR_EL0/TPIDRRO_EL0 + canary slot) removes the
+  null-page canary-load fault shape; init_array pointers
+  outside the image are skipped and recorded.
+- **Capstone discovery rebuilt.** Seeds: ALL defined dynsym
+  function symbols (FUNC/GNU_IFUNC any bind, plus JNI-named or
+  sized NOTYPE; linker symbols excluded), .init_array, ELF
+  entry, function-pointer relocations (RELATIVE/ABS64 into
+  exec, PLT excluded), static-table entries, and a .text
+  prologue sweep (prologue/paciasp/bti after ret/unconditional
+  branch/padding; candidates covered by another body pruned,
+  BL/tail targets kept and relabelled). Recursive BL/tail-call
+  targets are decoded from instruction encodings, not capstone
+  `op_str`. Bodies are bounded by dynsym st_size / next seed /
+  segment end (`bound_bytes`/`bound_kind` per function) so one
+  body cannot swallow fnPtr-only neighbours. Xref tracking now
+  covers ADR, LDR-literal, mov-reg propagation, ADD-result
+  addresses, and SHA-256 K/IV in big-endian as well as
+  little-endian word order; the LDR-unsigned decoder no longer
+  matches STR. The count is reported honestly against 22:
+  `function_count_delta_vs_round4`, `seed_provenance_counts`,
+  `discovered_seed_counts`, sweep candidate/pruned counts --
+  no forced match. Hash scoring also emits
+  `hash_core_below_threshold_top` so a near-miss core is visible
+  instead of an empty list.
+- **Expected evidence next CI:** `emulation.
+  registration_discovery` with `jni_onload_status` (ideally
+  `returned`), `registered_captured` = d/e/f with expected
+  signatures and `image_exec` fnPtrs, class shape, table-pointer
+  class (stack would confirm the dynamic-table diagnosis),
+  `expected_jni_check` all `match`; `entry_resolution` sources
+  `register_natives_capture`; matrix completion + length
+  contract + determinism as before; verdict
+  `emulation_shape_established`/`emulation_partial` -- or, if
+  OnLoad faults, the fault shape + partial phases naming exactly
+  where it stopped. Capstone: function count near 22 with
+  provenance showing dynsym/sweep/BL mix (exact 22 not
+  guaranteed; delta + provenance are the record), and a
+  hash-core candidate at score >= 4 or a below-threshold top
+  entry explaining the miss. Boundary, redaction, pins, and
+  exit codes (nonzero only on APK hash-gate failure) unchanged.
+  No local runs; CI is the judge.
 
 ## Honest limits
 
