@@ -33,19 +33,26 @@ Each release includes `SHA256SUMS.txt` so you can verify your download.
 - **Home / Live** — featured live match, live now, coming up, channels.
 - **Fixtures** — filter by All / Live / Today / Tomorrow / Upcoming /
   Recent, with counts and auto-refreshing scores.
-- **Channels** — browse by category; import an M3U playlist, an
-  Xtream Codes login, or a single stream; remove your channels anytime.
+- **Channels** — browse grouped by category (sport-like categories
+  first); import an M3U playlist, an Xtream Codes login, or a single
+  stream; quick-open a pasted stream URL with saving optional; remove
+  your channels anytime.
 - **Player** — HLS playback (hls.js, native HLS on macOS) with
   multi-source **Link 1..N** switching, automatic failover to the next
   link on a fatal error, a quality selector, a maximum-quality cap,
-  fullscreen, and error recovery with retry.
+  playback speed (0.5×–2×), fit/stretch/zoom resize modes, audio and
+  subtitle track selection when the stream offers them, an
+  always-on-top mini-player toggle, fullscreen, and error recovery
+  with retry. Speed, resize mode, and track-language preferences are
+  remembered.
 - **Favourites** — star matches and channels; saved between launches.
 - **Search** — teams, leagues, sports, venues, channels, categories.
 - **Settings** — autoplay, start muted, quality cap, compact cards,
   default category, refresh interval, clear local data.
 - **Keyboard shortcuts** — `/` or `Ctrl/Cmd+K` search, `Space`/`K`
   play-pause, `F` fullscreen, `M` mute, `←`/`→` seek ±10s,
-  `↑`/`↓` volume, `Esc` back.
+  `↑`/`↓` volume, `<`/`>` speed, `R` resize mode, `T` mini-player,
+  `Ctrl/Cmd+O` quick-open a stream URL, `Esc` back.
 
 ## Quick start
 
@@ -55,7 +62,8 @@ Each release includes `SHA256SUMS.txt` so you can verify your download.
    - paste your **M3U playlist** URL and choose *Import playlist*, or
    - enter your own provider's **Xtream Codes** server, username, and
      password, or
-   - **add a single stream** (`.m3u8` URL) with your own name/category.
+   - **add or quick-open a single stream** (`.m3u8` URL), optionally
+     saving it as a channel with your own name/category.
 3. Pick a channel or match and press play. If a match has several
    sources, switch with the **Link 1..N** chips.
 

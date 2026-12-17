@@ -936,13 +936,9 @@ declaring **28 entries** (28 local-header signatures found in
 total). The `json_object_start` pattern hits (88) inside the payload
 are incidental byte patterns in high-entropy data. So the shape is
 a ZIP container whose entry payloads are compressed and/or
-encrypted. No code references the name `dataf` (by-name references
-found only for `baseline.prof`/`baseline.profm`, `cache.dat`,
-`metadata.json`, `rv_binddatas.xml`), so if it is read at runtime it
-is via a constructed name or native code. Unknown: entry names,
-entry contents, and whether it is used at all — the census did not
-parse the central directory, and contents are outside this report's
-boundary in any case. `cache.dat` (137 B, mid entropy, one code
+encrypted. No code references the name `dataf` as an asset literal (round 3
+§k: substring hits are inside unrelated identifiers). Entry names
+were unknown in round 2; round 3 §k identifies the bundle. `cache.dat` (137 B, mid entropy, one code
 reference in `defpackage.b60`) is structured binary, plausibly a
 profile/cache record; contents unknown.
 
@@ -1036,6 +1032,144 @@ unknowns — live hosts, stream sources, config values, `dataf`
 contents, the 3,417 unassigned classes, operator identity — remain
 unknown for the reasons given in Unknown above; none of them is
 closable by another static pass of this kind.
+
+
+## Deep RE round 3
+
+Method: CI runs **50042397077** (SUCCESS, head `87cf860`; REA-deep leg
+failed on a script SyntaxError, all other legs produced evidence) and
+**50043106447** (SUCCESS, head `5349df7`, fix round: rea_deep syntax,
+ELF64 section-header format, baksmali default-package path, Ghidra
+Java-exception handling — every round-3 leg produced evidence).
+Tools on CI: REA 7.2.0 + JADX (as before), CFR 0.152, baksmali 3.0.9
+(pin-by-version, computed SHA-256 recorded in artifact), Ghidra
+11.4.2 (published SHA-256 verified, JDK 21). Same APK hash, same
+redaction boundary. APK not executed.
+
+### (i) `defpackage` clustering v2 — 855 → 3,199 assigned, mostly propagated
+
+Observed: expanded fingerprints + named-package anchors (392 seeds)
+plus label propagation over a 4,272-node / 24,215-edge reference graph
+(static-call, cast, new, type, extends edges) assigns **3,199 /
+4,272** (round 2: 855; delta +2,344 is coverage gained, not a
+like-for-like re-measurement). Tiers: high 166, medium 226, low 85,
+**propagated 2,722**, unassigned **1,073**. By subsystem:
+ads_mintegral 2,555 (2,309 propagated), player_media3 358, ui 159,
+crypto_config 32, network 24, storage 29, webview 10, firebase 8,
+playlist 8, admaven 5, update 2. Honest reading: the Mintegral
+number is graph-adjacent mass (its glue touches everything; max node
+degree 819), not proof 2,555 classes are ad logic. High+medium tiers
+(392) are the defensible core; propagated labels are neighbourhood
+inference. The app's own feature logic remains largely inside
+ui/player/crypto clusters plus the 1,073 unassigned.
+
+### (j) JADX-failed classes — all 83 recovered at smali level
+
+Observed: 83 failed (63 defpackage; subsystem guess: Mintegral 39,
+other 25, player 7, ui 3, storage 3, network 2, zip/asset 2,
+playlist 1, crypto 1). CFR 0.152 recovered **0** — expected, CFR
+reads JVM bytecode, not dex (attempt recorded honestly). Baksmali
+3.0.9 disassembled the single dex (8,141 class_defs, 59,507
+method_ids, 47,635 string_ids — **not multidex**) and **all 83/83
+failed classes were found** (1,854 methods, 3,044 const-strings;
+smali subsystem census: other 49, Mintegral 11, player 5, ui 5,
+storage 3, network/zip 2 each, firebase 2, playlist/crypto/admaven/
+json 1 each). So no class is now a black box below smali level;
+method bodies exist as bytecode even where JADX failed.
+
+### (k) `assets/dataf` solved in shape — an unrelated MEMU emulator bundle
+
+Observed (central-directory census, contents not extracted): 28
+entries, 15,774,799 B uncompressed / 5,022,817 B compressed, deflate
+22 + stored 6, **no encryption flag on any entry**. Entry names are
+plainly a `dataf/memu_run_time/MEMU/run_time/` tree: `memu-fb`,
+`memu-sdl`, `memu-x`, `memu-win.exe`, `memu-sdl.exe`, `SDL3.dll`,
+`libSDL3.so` (twice, identical size), `portaudio_x64.dll`, ROMs
+(`sdx-type07.rom`, `mfx.rom`, `boot-type07.rom`, `pascal0/1.rom`,
+`CFX-II.rom`), `.mtx` tape images, `memu.cfg`. That is the MEMU
+Memotech MTX emulator runtime for desktop platforms — **not** stream
+config, not Android code, and nothing in the app plausibly executes
+Windows/Linux binaries. Verdict: payload-shaped but functionally
+decoy/bloat (or a build-machine artefact swept into assets);
+`size-padding.dat` re-confirmed 5 MiB all-zero. Correction to round
+2: the 10 `dataf` substring hits are inside unrelated identifiers;
+no exact `dataf` asset-open literal is proven. Candidate readers by
+pattern only: `defpackage.v81` (non-literal asset open + Zip/GZIP
+streams) and a Mintegral file class. Who reads it, if anyone, remains
+unknown — but its contents are no longer an unknown that matters.
+
+### (l) Native verifier — JNI table recovered by Ghidra
+
+Observed (Ghidra 11.4.2 headless, arm64 + arm32 + shared-counter):
+`libdatastore_profile.so` is tiny (22 functions arm64, 14 arm32),
+exports only `JNI_OnLoad`, imports only 5 libc symbols
+(`__cxa_atexit/finalize`, `__register_atfork`, `memset`, `strlen`) —
+no file-I/O, network, or digest imports at all. The
+`JNINativeMethod` table was recovered (high confidence, both ABIs):
+**`d() -> byte[]`, `e() -> int`, `f(byte[], String, String, int) ->
+boolean`**, with 1 RegisterNatives vtable-call candidate each.
+SHA-256 K-constant prefix is present in `.rodata` (both ABIs); no
+AES/TEA/MD5/CRC constants. Inferred shape: a seed provider (`d`),
+a version/state int (`e`), and a verify predicate (`f`: bytes + two
+strings + int) with a self-contained SHA-256 — consistent with
+cert/config binding done in native code, inputs supplied from Java.
+Hash-flow caller census is empty because there are no digest imports
+to call: the hashing is internal. No bypass detail is reported.
+`libdatastore_shared_counter.so` confirmed genuine AndroidX (41
+functions, static `Java_*` exports, mmap/file callers, stack canary;
+profile lib has no canary, no BIND_NOW, RELRO partial, NX on).
+Round-2 ELF64 parser bug root-caused (section format string) and
+fixed; 64-bit census now complete.
+
+### (m) Config / player / ads / network depth
+
+Observed: 17 config/catalogue candidate classes (top `defpackage.de2`
+— crypto+JSON+network+cert-binding, AES/CBC + SHA-256, JSON field
+names include `link_key`, `playback_key`, `request_type`,
+`request_body`, `stream_url` shapes — names only); crypto+JSON+
+network co-occurrence in only 4 classes. Cert-binding touches 30
+classes. Update: 304 update-touching classes, install-permission
+evidence in Splash + `hp1`; **forced-vs-optional still not decidable**
+(no cancelable-flag literals in update classes). Player: 358-class
+Media3 cluster, header field names Referer/Origin/User-Agent/Cookie
+present, DRM session-manager shape in 24 files (mostly Mintegral
+ExoPlayer2; no app licence flow proven), PiP in PlayerActivity,
+ExternalPlayback contract = VIEW/BROWSABLE, http/https/rtsp/rtspt/
+file/content, `video/*` + mpegurl MIME. Ads/network: **no JS bridge
+interfaces at all** (0 `addJavascriptInterface`), WebView JS on ×11,
+mixed-content always ×7, file-access flags mixed true/false across
+SDKs; OkHttp interceptor-touching classes 0 (app networking is not
+OkHttp-interceptor shaped), Retrofit absent, TLS pinning evidence
+present (CertificatePinner/pin shape, values withheld) inside SDK
+code, cleartext allowed, no network-security-config. Firebase:
+analytics + Crashlytics + remote-config key names present
+(`dma_consent_settings`, `gmp_app_id` shapes), project ids withheld.
+Screens: 157 layouts, 33 activity/fragment classes, drawer =
+Network Stream / Playlists / Cric Score / Foot Score / Floating
+Player / Enable Low Quality / Copyright / Telegram / Contact /
+Update App / Share / Exit; dialogs: add-playlist, edge-policy,
+error, floating-player, links, ns, video-set.
+
+### (n) REA deep tools
+
+Observed: 288 tools advertised, 26/26 calls ok (evidence ids in
+artifact): `inspect_android_jni_bindings` whole-APK, class inspect +
+reference trace for 12 key `app.cricfy.*` classes (PlayerActivity 129
+members/61 methods; FloatingPlayer 13 referrers; Splash 15; utils.a
+17 members/6 referrers), 1 method structural summary. Honest gap:
+the JNI-bindings summary extraction returned zero declarations —
+either the server summary shape or our parser missed them; Ghidra
+§l is the JNI evidence of record. REA coverage is otherwise complete
+for advertised Android tools.
+
+Round-3 net effect: assignment coverage 855→3,199 (tiered honestly),
+failed classes 83/83 at smali, `dataf` identified as emulator bloat,
+native verifier's JNI contract recovered, JS-bridge absence and
+pinning presence established. Still unknown: live hosts/stream
+sources/config values (encrypted channel), 1,073 unassigned classes'
+exact roles, forced-update enforcement, runtime behaviour (never
+executed), operator identity. None is closable by more static passes
+of this kind; runtime observation would be the next evidence type.
 
 ## Feature matrix for the desktop clone
 

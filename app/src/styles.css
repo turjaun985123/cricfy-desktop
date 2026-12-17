@@ -1004,6 +1004,42 @@ body.compact .channel-card {
   background: #000;
 }
 
+/* Resize modes (R key / player-bar button). */
+.player-wrap video.resize-fit {
+  object-fit: contain;
+}
+
+.player-wrap video.resize-stretch {
+  object-fit: fill;
+}
+
+.player-wrap video.resize-zoom {
+  object-fit: cover;
+}
+
+.player-bar #audio-track-wrap:not([hidden]),
+.player-bar #subtitle-track-wrap:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.check-row input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .player-overlay {
   position: absolute;
   inset: 0;

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import Hls from "hls.js";
 import "./styles.css";
 
@@ -59,7 +60,25 @@ interface Settings {
   defaultCategory: string;
   /** Cap on automatic playback quality (rendition height); 0 = no cap. */
   maxHeight: number;
+  /** Playback speed; one of PLAYBACK_RATES. */
+  playbackRate: number;
+  /** How video fills the player box. */
+  resizeMode: ResizeMode;
+  /** Preferred audio-track language/name from the stream; "" = stream default. */
+  preferredAudioLang: string;
+  /** Preferred subtitle language/name; "" = stream default, "off" = hidden. */
+  preferredSubtitleLang: string;
 }
+
+type ResizeMode = "fit" | "stretch" | "zoom";
+
+const RESIZE_MODES: { mode: ResizeMode; label: string }[] = [
+  { mode: "fit", label: "Fit" },
+  { mode: "stretch", label: "Stretch" },
+  { mode: "zoom", label: "Zoom" },
+];
+
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 const DEFAULT_SETTINGS: Settings = {
   autoplay: true,
@@ -68,12 +87,16 @@ const DEFAULT_SETTINGS: Settings = {
   refreshSeconds: 30,
   defaultCategory: "All",
   maxHeight: 0,
+  playbackRate: 1,
+  resizeMode: "fit",
+  preferredAudioLang: "",
+  preferredSubtitleLang: "",
 };
 
 const ALLOWED_MAX_HEIGHTS = [0, 360, 480, 720, 1080];
 
 /** Keep in step with package.json / Cargo.toml / tauri.conf.json. */
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "1.0.1";
 
 /* ------------------------------------------------------------------ */
 /* State                                                               */
@@ -106,6 +129,8 @@ interface AppState {
   directMessage: { kind: "ok" | "error"; text: string } | null;
   xtreamMessage: { kind: "ok" | "error"; text: string } | null;
   lastPlaylistUrl: string;
+  /** Quick-opened stream that is not saved as a channel (player only). */
+  quickChannel: Channel | null;
 }
 
 const state: AppState = {
@@ -126,6 +151,7 @@ const state: AppState = {
   directMessage: null,
   xtreamMessage: null,
   lastPlaylistUrl: "",
+  quickChannel: null,
 };
 
 let hls: Hls | null = null;
@@ -135,6 +161,10 @@ let pendingConfirm: string | null = null;
 let playerError: string | null = null;
 /** Source indexes already tried since the last manual source pick. */
 let failoverTried = new Set<number>();
+/** Whether the window is pinned always-on-top (mini-player). Session only. */
+let alwaysOnTop = false;
+/** Which direct-form submit button was used: save only, or play now. */
+let directIntent: "add" | "play" = "add";
 
 /* ------------------------------------------------------------------ */
 /* Browser-preview fallback data                                       */
@@ -359,6 +389,27 @@ function sanitizeSettings(value: unknown): Settings {
   ) {
     settings.maxHeight = raw.maxHeight;
   }
+  if (
+    typeof raw.playbackRate === "number" &&
+    PLAYBACK_RATES.includes(raw.playbackRate)
+  ) {
+    settings.playbackRate = raw.playbackRate;
+  }
+  if (
+    raw.resizeMode === "fit" ||
+    raw.resizeMode === "stretch" ||
+    raw.resizeMode === "zoom"
+  ) {
+    settings.resizeMode = raw.resizeMode;
+  }
+  if (typeof raw.preferredAudioLang === "string") {
+    settings.preferredAudioLang = raw.preferredAudioLang.trim().slice(0, 32);
+  }
+  if (typeof raw.preferredSubtitleLang === "string") {
+    settings.preferredSubtitleLang = raw.preferredSubtitleLang
+      .trim()
+      .slice(0, 32);
+  }
   return settings;
 }
 
@@ -523,6 +574,8 @@ const ICONS: Record<string, string> = {
   volume:
     '<path d="M4 10v4h4l5 4V6l-5 4H4z"/><path d="M16 9a4.2 4.2 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>',
   ball: '<circle cx="12" cy="12" r="9"/><path d="M6.5 5.5a12 12 0 0 1 0 13M17.5 5.5a12 12 0 0 0 0 13"/>',
+  pin: '<path d="M9 4h6l-1 7 3 3H7l3-3z"/><path d="M12 14v7"/>',
+  resize: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
 };
 
 function icon(name: string): string {
@@ -547,7 +600,36 @@ function allChannels(): Channel[] {
 }
 
 function channelById(id: string): Channel | undefined {
+  if (state.quickChannel?.id === id) return state.quickChannel;
   return allChannels().find((channel) => channel.id === id);
+}
+
+/** Sport-like categories first (cricket/football-led, like the original
+ * app's sports grouping), then everything else alphabetically. Channel
+ * categories come from playlist group-titles, so this is a heuristic
+ * ordering over the existing category field, not a new data model. */
+const SPORT_CATEGORY_RANK: [RegExp, number][] = [
+  [/cricket/i, 0],
+  [/football|soccer/i, 1],
+  [/^sports?\b|live sports/i, 2],
+  [/tennis/i, 3],
+  [/basketball|nba/i, 4],
+  [/hockey/i, 5],
+  [/golf/i, 6],
+  [/racing|motorsport|f1/i, 7],
+  [/wrestling|boxing|mma|ufc/i, 8],
+];
+
+function categoryRank(category: string): number {
+  for (const [pattern, rank] of SPORT_CATEGORY_RANK) {
+    if (pattern.test(category)) return rank;
+  }
+  return 100;
+}
+
+function compareCategories(a: string, b: string): number {
+  const byRank = categoryRank(a) - categoryRank(b);
+  return byRank !== 0 ? byRank : a.localeCompare(b);
 }
 
 function matchById(id: string): Match | undefined {
@@ -559,7 +641,7 @@ function categories(): string[] {
   for (const channel of allChannels()) {
     if (!seen.includes(channel.category)) seen.push(channel.category);
   }
-  return seen;
+  return seen.sort(compareCategories);
 }
 
 function liveMatches(): Match[] {
@@ -939,18 +1021,35 @@ function channelsView(): string {
     ? `<div class="form-msg ${state.xtreamMessage.kind}" id="xtream-msg" role="status" aria-live="polite">${esc(state.xtreamMessage.text)}</div>`
     : `<div class="form-msg" id="xtream-msg" role="status" aria-live="polite"></div>`;
 
+  // "All" groups channels under their category (sport-like categories
+  // first, see compareCategories); a single category stays a flat grid.
+  const grouped = state.selectedCategory === "All" && categories().length > 1;
+  const channelSections =
+    filtered.length === 0
+      ? emptyState(
+          "No channels in this category",
+          "Import a playlist or add a stream URL below, or browse everything.",
+          `<button class="btn primary" data-action="category" data-category="All">Show all channels</button>`,
+        )
+      : grouped
+        ? categories()
+            .map((category) => {
+              const inCategory = filtered.filter(
+                (c) => c.category === category,
+              );
+              if (inCategory.length === 0) return "";
+              return `<section class="section" style="margin-top:24px">
+                ${sectionHead(category, `${inCategory.length} channel(s)`)}
+                <div class="channel-grid">${inCategory.map(channelCard).join("")}</div>
+              </section>`;
+            })
+            .join("")
+        : `<div class="channel-grid">${filtered.map(channelCard).join("")}</div>`;
+
   return `
     <div class="eyebrow">Browse</div>
     <div class="chip-row">${chips}</div>
-    ${
-      filtered.length > 0
-        ? `<div class="channel-grid">${filtered.map(channelCard).join("")}</div>`
-        : emptyState(
-            "No channels in this category",
-            "Import a playlist or add a stream URL below, or browse everything.",
-            `<button class="btn primary" data-action="category" data-category="All">Show all channels</button>`,
-          )
-    }
+    ${channelSections}
     <div class="two-col">
       <section class="panel">
         <h3>Import your M3U playlist</h3>
@@ -971,26 +1070,35 @@ function channelsView(): string {
         </form>
       </section>
       <section class="panel">
-        <h3>Add a single stream</h3>
+        <h3>Add or quick-open a stream</h3>
         <p class="hint">
-          Add any HLS stream URL (.m3u8) you are entitled to watch. It is saved
-          locally with your other channels.
+          Paste any HLS stream URL (.m3u8) you are entitled to watch.
+          <strong>Play now</strong> opens it immediately; untick
+          “Save as channel” to watch without keeping it. Saved streams
+          stay only on this device. (<kbd>Ctrl</kbd>+<kbd>O</kbd> jumps here.)
         </p>
         <form class="form-grid" id="direct-form">
           <div class="field">
-            <label for="direct-name">Channel name</label>
-            <input id="direct-name" name="name" type="text" required placeholder="My channel" />
+            <label for="direct-url">Stream URL (.m3u8)</label>
+            <input id="direct-url" name="url" type="url" required placeholder="https://example.com/stream.m3u8" />
+          </div>
+          <div class="field">
+            <label for="direct-name">Channel name (optional)</label>
+            <input id="direct-name" name="name" type="text" placeholder="Defaults to the stream host" />
           </div>
           <div class="field">
             <label for="direct-category">Category</label>
             <input id="direct-category" name="category" type="text" placeholder="My Streams" />
           </div>
-          <div class="field">
-            <label for="direct-url">Stream URL (.m3u8)</label>
-            <input id="direct-url" name="url" type="url" required placeholder="https://example.com/stream.m3u8" />
-          </div>
+          <label class="check-row" for="direct-save">
+            <input id="direct-save" name="save" type="checkbox" checked />
+            Save as channel
+          </label>
           ${directMsg}
-          <button class="btn primary" type="submit">${icon("plus")} Add channel</button>
+          <div style="display:flex; gap:10px; flex-wrap:wrap">
+            <button class="btn primary" type="submit" id="direct-play-btn">${icon("play")} Play now</button>
+            <button class="btn" type="submit" id="direct-add-btn">${icon("plus")} Add channel</button>
+          </div>
         </form>
       </section>
       <section class="panel">
@@ -1201,6 +1309,10 @@ function settingsView(): string {
           <div><dt><kbd>M</kbd></dt><dd>Mute / unmute (player)</dd></div>
           <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Seek 10 seconds (player)</dd></div>
           <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volume (player)</dd></div>
+          <div><dt><kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd>Playback speed 0.5×–2× (player)</dd></div>
+          <div><dt><kbd>R</kbd></dt><dd>Resize mode: fit / stretch / zoom (player)</dd></div>
+          <div><dt><kbd>T</kbd></dt><dd>Mini-player: keep window on top (player)</dd></div>
+          <div><dt><kbd>Ctrl</kbd>+<kbd>O</kbd></dt><dd>Quick-open a stream URL</dd></div>
         </dl>
       </section>
       <section class="panel">
@@ -1248,10 +1360,19 @@ function playerView(): string {
   const failoverNote = state.playerFailoverNote
     ? `<p class="form-msg ok">${esc(state.playerFailoverNote)}</p>`
     : "";
-  const sourceNote =
-    channel.source === "demo"
+  const isQuick = state.quickChannel?.id === channel.id;
+  const sourceNote = isQuick
+    ? "Quick-opened by you and not saved. Use “Save as channel” to keep it."
+    : channel.source === "demo"
       ? "This is a public demo/test stream published for player testing."
       : "This stream was added by you and is stored only on this device.";
+  const speedOptions = PLAYBACK_RATES.map((rate) => {
+    const selected = state.settings.playbackRate === rate ? "selected" : "";
+    return `<option value="${rate}" ${selected}>${rate}×</option>`;
+  }).join("");
+  const resizeLabel =
+    RESIZE_MODES.find((entry) => entry.mode === state.settings.resizeMode)
+      ?.label ?? "Fit";
 
   return `
     <div class="player-head">
@@ -1259,14 +1380,16 @@ function playerView(): string {
       <div class="player-title">${esc(channel.name)}</div>
       <span class="pill">${esc(channel.category)}</span>
       ${
-        channel.source === "demo"
-          ? '<span class="pill demo">Demo stream</span>'
-          : '<span class="pill upcoming">Your stream</span>'
+        isQuick
+          ? '<span class="pill upcoming" id="player-source-pill">Quick open · not saved</span>'
+          : channel.source === "demo"
+            ? '<span class="pill demo">Demo stream</span>'
+            : '<span class="pill upcoming">Your stream</span>'
       }
-      ${favChannelBtn(channel)}
+      ${isQuick ? "" : favChannelBtn(channel)}
     </div>
     <div class="player-wrap" id="player-wrap">
-      <video id="player-video" controls playsinline aria-label="Video player: ${esc(channel.name)}"></video>
+      <video id="player-video" class="resize-${state.settings.resizeMode}" controls playsinline aria-label="Video player: ${esc(channel.name)}"></video>
       <div class="player-overlay" id="player-overlay" aria-live="polite"></div>
     </div>
     <div class="player-bar">
@@ -1276,6 +1399,26 @@ function playerView(): string {
       <select id="quality-select" disabled aria-label="Playback quality">
         <option value="-1">Auto</option>
       </select>
+      <label class="hint" for="speed-select">Speed</label>
+      <select id="speed-select" aria-label="Playback speed">${speedOptions}</select>
+      <span id="audio-track-wrap" hidden>
+        <label class="hint" for="audio-track-select">Audio</label>
+        <select id="audio-track-select" aria-label="Audio track"></select>
+      </span>
+      <span id="subtitle-track-wrap" hidden>
+        <label class="hint" for="subtitle-track-select">Subtitles</label>
+        <select id="subtitle-track-select" aria-label="Subtitle track"></select>
+      </span>
+      <button class="btn" data-action="player-resize" id="player-resize-btn"
+        aria-label="Resize mode: ${resizeLabel}. Activate to change."
+        title="Resize mode (R)">${icon("resize")} ${resizeLabel}</button>
+      <button class="btn" data-action="player-ontop" id="player-ontop-btn"
+        aria-pressed="${alwaysOnTop}" title="Keep this window on top of others (T)">${icon("pin")} Mini-player</button>
+      ${
+        isQuick
+          ? `<button class="btn" data-action="player-save-quick" id="player-save-quick-btn">${icon("plus")} Save as channel</button>`
+          : ""
+      }
       <span class="spacer"></span>
       <button class="btn" data-action="player-fullscreen">${icon("maximize")} Fullscreen</button>
     </div>
@@ -1284,7 +1427,8 @@ function playerView(): string {
     <p class="hint player-keys">
       Keys: <kbd>Space</kbd> play/pause · <kbd>F</kbd> fullscreen ·
       <kbd>M</kbd> mute · <kbd>←</kbd><kbd>→</kbd> seek 10s ·
-      <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>Esc</kbd> back
+      <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>&lt;</kbd><kbd>&gt;</kbd> speed ·
+      <kbd>R</kbd> resize · <kbd>T</kbd> mini-player · <kbd>Esc</kbd> back
     </p>
     <p class="now-playing">
       ${esc(channel.description)}<br />
@@ -1567,6 +1711,171 @@ function applyQualityCap(): void {
   hls.autoLevelCapping = cap >= 0 ? cap : lowest;
 }
 
+function applyPlaybackRate(): void {
+  const video = playerVideo();
+  if (video) video.playbackRate = state.settings.playbackRate;
+}
+
+function setPlaybackRate(rate: number): void {
+  if (!PLAYBACK_RATES.includes(rate)) return;
+  state.settings.playbackRate = rate;
+  applyPlaybackRate();
+  const select = document.getElementById(
+    "speed-select",
+  ) as HTMLSelectElement | null;
+  if (select) select.value = String(rate);
+  void saveSettings();
+  toast(`Speed ${rate}×`);
+}
+
+function stepPlaybackRate(direction: 1 | -1): void {
+  const index = PLAYBACK_RATES.indexOf(state.settings.playbackRate);
+  const next = Math.min(
+    PLAYBACK_RATES.length - 1,
+    Math.max(0, (index < 0 ? PLAYBACK_RATES.indexOf(1) : index) + direction),
+  );
+  setPlaybackRate(PLAYBACK_RATES[next]);
+}
+
+function cycleResizeMode(): void {
+  const index = RESIZE_MODES.findIndex(
+    (entry) => entry.mode === state.settings.resizeMode,
+  );
+  const next = RESIZE_MODES[(index + 1) % RESIZE_MODES.length];
+  state.settings.resizeMode = next.mode;
+  const video = playerVideo();
+  if (video) video.className = `resize-${next.mode}`;
+  const button = document.getElementById("player-resize-btn");
+  if (button) {
+    button.innerHTML = `${icon("resize")} ${next.label}`;
+    button.setAttribute(
+      "aria-label",
+      `Resize mode: ${next.label}. Activate to change.`,
+    );
+  }
+  void saveSettings();
+  toast(`Resize: ${next.label}`);
+}
+
+/** Mini-player: pin the app window above other windows (Tauri only). */
+async function toggleAlwaysOnTop(): Promise<void> {
+  if (!isTauri()) {
+    toast("Mini-player (always on top) is only available in the desktop app.");
+    return;
+  }
+  const next = !alwaysOnTop;
+  try {
+    await getCurrentWindow().setAlwaysOnTop(next);
+    alwaysOnTop = next;
+    const button = document.getElementById("player-ontop-btn");
+    if (button) button.setAttribute("aria-pressed", String(alwaysOnTop));
+    toast(
+      alwaysOnTop
+        ? "Mini-player on: window stays on top."
+        : "Mini-player off.",
+    );
+  } catch {
+    toast("The system would not let CricDesk stay on top.");
+  }
+}
+
+/* Audio / subtitle tracks (hls.js). Native-HLS webviews expose no
+ * standard track list, so the selects simply stay hidden there. */
+
+interface TrackLike {
+  name: string;
+  lang?: string;
+}
+
+function trackLabel(track: TrackLike, index: number, kind: string): string {
+  const name = track.name?.trim();
+  if (name) return track.lang ? `${name} (${track.lang})` : name;
+  return track.lang ? track.lang : `${kind} ${index + 1}`;
+}
+
+/** Stable preference key for a track: language when present, else name. */
+function trackKey(track: TrackLike): string {
+  return (track.lang || track.name || "").trim();
+}
+
+function trackMatchesPreference(track: TrackLike, preference: string): boolean {
+  const pref = preference.trim().toLowerCase();
+  if (!pref) return false;
+  const lang = (track.lang ?? "").trim().toLowerCase();
+  const name = (track.name ?? "").trim().toLowerCase();
+  return (
+    name === pref ||
+    lang === pref ||
+    lang.startsWith(`${pref}-`) ||
+    pref.startsWith(`${lang}-`)
+  );
+}
+
+/** Re-apply the saved audio/subtitle preference to a fresh stream. */
+function applyTrackPreferences(): void {
+  if (!hls) return;
+  const audioPref = state.settings.preferredAudioLang;
+  if (audioPref && hls.audioTracks.length > 1) {
+    const index = hls.audioTracks.findIndex((track) =>
+      trackMatchesPreference(track, audioPref),
+    );
+    if (index >= 0 && index !== hls.audioTrack) hls.audioTrack = index;
+  }
+  const subtitlePref = state.settings.preferredSubtitleLang;
+  if (subtitlePref === "off") {
+    hls.subtitleDisplay = false;
+  } else if (subtitlePref && hls.subtitleTracks.length > 0) {
+    const index = hls.subtitleTracks.findIndex((track) =>
+      trackMatchesPreference(track, subtitlePref),
+    );
+    if (index >= 0) {
+      if (index !== hls.subtitleTrack) hls.subtitleTrack = index;
+      hls.subtitleDisplay = true;
+    }
+  }
+}
+
+/** Show/populate the track selects; hidden when the stream has no choice. */
+function populateTrackSelects(): void {
+  const audioWrap = document.getElementById("audio-track-wrap");
+  const audioSelect = document.getElementById(
+    "audio-track-select",
+  ) as HTMLSelectElement | null;
+  const subtitleWrap = document.getElementById("subtitle-track-wrap");
+  const subtitleSelect = document.getElementById(
+    "subtitle-track-select",
+  ) as HTMLSelectElement | null;
+  if (!audioWrap || !audioSelect || !subtitleWrap || !subtitleSelect) return;
+
+  const audioTracks = hls?.audioTracks ?? [];
+  audioWrap.hidden = audioTracks.length <= 1;
+  if (audioTracks.length > 1 && hls) {
+    audioSelect.innerHTML = audioTracks
+      .map(
+        (track, index) =>
+          `<option value="${index}">${esc(trackLabel(track, index, "Audio"))}</option>`,
+      )
+      .join("");
+    audioSelect.value = String(hls.audioTrack);
+  }
+
+  const subtitleTracks = hls?.subtitleTracks ?? [];
+  subtitleWrap.hidden = subtitleTracks.length === 0;
+  if (subtitleTracks.length > 0 && hls) {
+    subtitleSelect.innerHTML =
+      '<option value="-1">Off</option>' +
+      subtitleTracks
+        .map(
+          (track, index) =>
+            `<option value="${index}">${esc(trackLabel(track, index, "Subtitles"))}</option>`,
+        )
+        .join("");
+    subtitleSelect.value = hls.subtitleDisplay
+      ? String(hls.subtitleTrack)
+      : "-1";
+  }
+}
+
 function setupPlayer(): void {
   const channel = state.playerChannelId
     ? channelById(state.playerChannelId)
@@ -1577,6 +1886,7 @@ function setupPlayer(): void {
   destroyPlayer();
   playerError = null;
   video.muted = state.settings.startMuted;
+  video.playbackRate = state.settings.playbackRate;
   showPlayerLoading();
   syncPlayerButtons();
 
@@ -1627,7 +1937,26 @@ function setupPlayer(): void {
     player.on(Hls.Events.MANIFEST_PARSED, () => {
       populateQualityLevels();
       applyQualityCap();
+      applyTrackPreferences();
+      populateTrackSelects();
+      applyPlaybackRate();
       maybePlay();
+    });
+    player.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+      if (hls !== player) return;
+      applyTrackPreferences();
+      populateTrackSelects();
+    });
+    player.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+      if (hls !== player) return;
+      applyTrackPreferences();
+      populateTrackSelects();
+    });
+    player.on(Hls.Events.AUDIO_TRACK_SWITCHED, () => {
+      if (hls === player) populateTrackSelects();
+    });
+    player.on(Hls.Events.SUBTITLE_TRACK_SWITCH, () => {
+      if (hls === player) populateTrackSelects();
     });
     player.on(Hls.Events.LEVEL_SWITCHED, () => {
       applyQualityCap();
@@ -1910,26 +2239,52 @@ async function importXtream(
   toast(`Imported ${fresh} channel(s).`);
 }
 
+/**
+ * The single-stream form doubles as quick-open: `play` opens the player
+ * immediately, `save` keeps it as a channel. Play-without-save keeps an
+ * ephemeral quick channel that only the player can see (it can still be
+ * saved from the player). Re-entering an existing URL just opens it.
+ */
 async function addDirectChannel(
   name: string,
   category: string,
   url: string,
+  save: boolean,
+  play: boolean,
 ): Promise<void> {
-  if (allChannels().some((c) => c.streamUrl === url)) {
+  const existing = allChannels().find((c) => c.streamUrl === url);
+  if (existing) {
+    if (play) {
+      openPlayer(existing.id);
+      toast(`Already in your channels — playing “${existing.name}”.`);
+      return;
+    }
     throw new Error("That stream URL is already in your channels.");
   }
   const channel: Channel = {
-    id: `user-${crypto.randomUUID()}`,
+    id: `${save ? "user" : "quick"}-${crypto.randomUUID()}`,
     name,
     category: category || "My Streams",
     streamUrl: url,
     source: "user",
-    description: "Stream added by you.",
+    description: save
+      ? "Stream added by you."
+      : "Quick-opened stream (not saved).",
     logoUrl: null,
   };
-  state.userChannels = [channel, ...state.userChannels];
-  await saveUserChannels();
-  state.selectedCategory = "All";
+  if (save) {
+    state.userChannels = [channel, ...state.userChannels];
+    await saveUserChannels();
+    state.selectedCategory = "All";
+  }
+  if (play) {
+    if (!save) state.quickChannel = channel;
+    openPlayer(channel.id);
+    toast(
+      save ? `Playing “${name}”.` : `Playing “${name}” (not saved).`,
+    );
+    return;
+  }
   const notHls = !/\.m3u8($|\?)/i.test(url);
   state.directMessage = {
     kind: "ok",
@@ -1941,6 +2296,21 @@ async function addDirectChannel(
   };
   render();
   toast(`Added “${name}”.`);
+}
+
+/** Promote the ephemeral quick-open stream to a saved channel, in place
+ * (no re-render, so playback is not interrupted). */
+async function saveQuickChannel(): Promise<void> {
+  const channel = state.quickChannel;
+  if (!channel) return;
+  channel.description = "Stream added by you.";
+  state.userChannels = [channel, ...state.userChannels];
+  state.quickChannel = null;
+  await saveUserChannels();
+  document.getElementById("player-save-quick-btn")?.remove();
+  const pill = document.getElementById("player-source-pill");
+  if (pill) pill.textContent = "Your stream";
+  toast(`Saved “${channel.name}” to your channels.`);
 }
 
 function validHttpUrl(value: string): boolean {
@@ -1957,6 +2327,13 @@ function validHttpUrl(value: string): boolean {
 /* ------------------------------------------------------------------ */
 
 document.addEventListener("click", (event) => {
+  // Which direct-form submit button was pressed (both submit the form).
+  const submitBtn = (event.target as HTMLElement).closest<HTMLElement>(
+    "#direct-play-btn, #direct-add-btn",
+  );
+  if (submitBtn) {
+    directIntent = submitBtn.id === "direct-play-btn" ? "play" : "add";
+  }
   const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
   if (!target) return;
   const action = target.dataset.action ?? "";
@@ -2081,6 +2458,15 @@ document.addEventListener("click", (event) => {
     case "player-fullscreen":
       toggleFullscreen();
       break;
+    case "player-resize":
+      cycleResizeMode();
+      break;
+    case "player-ontop":
+      void toggleAlwaysOnTop();
+      break;
+    case "player-save-quick":
+      void saveQuickChannel();
+      break;
     case "player-retry":
       playerError = null;
       failoverTried = new Set([state.playerSourceIndex]);
@@ -2097,6 +2483,40 @@ document.addEventListener("change", (event) => {
 
   if (target.id === "quality-select" && hls) {
     hls.currentLevel = Number((target as HTMLSelectElement).value);
+    return;
+  }
+
+  if (target.id === "speed-select") {
+    setPlaybackRate(Number((target as HTMLSelectElement).value));
+    return;
+  }
+
+  if (target.id === "audio-track-select" && hls) {
+    const index = Number((target as HTMLSelectElement).value);
+    const track = hls.audioTracks[index];
+    if (track) {
+      hls.audioTrack = index;
+      state.settings.preferredAudioLang = trackKey(track);
+      void saveSettings();
+    }
+    return;
+  }
+
+  if (target.id === "subtitle-track-select" && hls) {
+    const index = Number((target as HTMLSelectElement).value);
+    if (index < 0) {
+      hls.subtitleDisplay = false;
+      state.settings.preferredSubtitleLang = "off";
+      void saveSettings();
+    } else {
+      const track = hls.subtitleTracks[index];
+      if (track) {
+        hls.subtitleTrack = index;
+        hls.subtitleDisplay = true;
+        state.settings.preferredSubtitleLang = trackKey(track);
+        void saveSettings();
+      }
+    }
     return;
   }
 
@@ -2169,21 +2589,23 @@ document.addEventListener("submit", (event) => {
   if (form.id === "direct-form") {
     event.preventDefault();
     const data = new FormData(form);
-    const name = String(data.get("name") ?? "").trim();
-    const category = String(data.get("category") ?? "").trim();
     const url = String(data.get("url") ?? "").trim();
-    if (!name) {
-      setFormMessage("direct-msg", "error", "Give the channel a name.");
-      return;
-    }
+    const category = String(data.get("category") ?? "").trim();
     if (!validHttpUrl(url)) {
       setFormMessage("direct-msg", "error", "Enter a valid http(s) stream URL.");
       return;
     }
-    addDirectChannel(name, category, url).catch((error: Error) => {
-      state.directMessage = { kind: "error", text: error.message };
-      setFormMessage("direct-msg", "error", error.message);
-    });
+    const name =
+      String(data.get("name") ?? "").trim() || streamHost(url);
+    const play = directIntent === "play";
+    // "Add channel" always saves; "Play now" honours the checkbox.
+    const save = play ? data.get("save") !== null : true;
+    addDirectChannel(name, category, url, save, play).catch(
+      (error: Error) => {
+        state.directMessage = { kind: "error", text: error.message };
+        setFormMessage("direct-msg", "error", error.message);
+      },
+    );
   }
 
   if (form.id === "xtream-form") {
@@ -2277,6 +2699,17 @@ document.addEventListener("keydown", (event) => {
     return;
   }
 
+  if (
+    (event.ctrlKey || event.metaKey) &&
+    event.key.toLowerCase() === "o" &&
+    target.id !== "direct-url"
+  ) {
+    event.preventDefault();
+    setView("channels");
+    document.getElementById("direct-url")?.focus();
+    return;
+  }
+
   if (event.key === "Escape") {
     if (document.fullscreenElement) return; // Browser exits fullscreen.
     if (target === searchInput && searchInput.value) {
@@ -2334,6 +2767,24 @@ document.addEventListener("keydown", (event) => {
       video.muted = !video.muted;
       syncPlayerButtons();
       toast(video.muted ? "Muted" : "Unmuted");
+      break;
+    case "<":
+      event.preventDefault();
+      stepPlaybackRate(-1);
+      break;
+    case ">":
+      event.preventDefault();
+      stepPlaybackRate(1);
+      break;
+    case "r":
+    case "R":
+      event.preventDefault();
+      cycleResizeMode();
+      break;
+    case "t":
+    case "T":
+      event.preventDefault();
+      void toggleAlwaysOnTop();
       break;
     case "ArrowLeft":
     case "ArrowRight": {

@@ -18,7 +18,7 @@ app/
     vite-env.d.ts       Vite type declarations
   src-tauri/
     tauri.conf.json     Tauri 2 config (productName CricDesk,
-                        identifier app.cricdesk.desktop, version 1.0.0)
+                        identifier app.cricdesk.desktop, version 1.0.1)
     capabilities/       Minimal permissions (core:default only)
     Cargo.toml          Rust crate manifest
     build.rs            Tauri build hook

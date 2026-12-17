@@ -101,6 +101,15 @@ pub struct Settings {
     /// Cap on automatic playback quality, as a rendition height in pixels.
     /// 0 = no cap (auto); otherwise one of 360 / 480 / 720 / 1080.
     pub max_height: u32,
+    /// Playback speed; one of 0.5 / 0.75 / 1 / 1.25 / 1.5 / 2.
+    pub playback_rate: f64,
+    /// How video fills the player box: "fit" | "stretch" | "zoom".
+    pub resize_mode: String,
+    /// Preferred audio-track language/name; empty = stream default.
+    pub preferred_audio_lang: String,
+    /// Preferred subtitle language/name; empty = stream default,
+    /// "off" = subtitles hidden.
+    pub preferred_subtitle_lang: String,
 }
 
 impl Default for Settings {
@@ -112,6 +121,10 @@ impl Default for Settings {
             refresh_seconds: 30,
             default_category: "All".to_string(),
             max_height: 0,
+            playback_rate: 1.0,
+            resize_mode: "fit".to_string(),
+            preferred_audio_lang: String::new(),
+            preferred_subtitle_lang: String::new(),
         }
     }
 }
@@ -127,6 +140,20 @@ impl Settings {
         if !matches!(self.max_height, 0 | 360 | 480 | 720 | 1080) {
             self.max_height = 0;
         }
+        if ![0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+            .iter()
+            .any(|allowed| (self.playback_rate - allowed).abs() < f64::EPSILON)
+        {
+            self.playback_rate = 1.0;
+        }
+        self.resize_mode = match self.resize_mode.trim() {
+            "stretch" => "stretch".to_string(),
+            "zoom" => "zoom".to_string(),
+            _ => "fit".to_string(),
+        };
+        self.preferred_audio_lang = self.preferred_audio_lang.trim().chars().take(32).collect();
+        self.preferred_subtitle_lang =
+            self.preferred_subtitle_lang.trim().chars().take(32).collect();
         self
     }
 }
@@ -228,6 +255,68 @@ mod tests {
         }
         .sanitized();
         assert_eq!(settings.default_category.chars().count(), 64);
+    }
+
+    #[test]
+    fn settings_defaults_include_player_preferences() {
+        let settings = Settings::default();
+        assert_eq!(settings.playback_rate, 1.0);
+        assert_eq!(settings.resize_mode, "fit");
+        assert!(settings.preferred_audio_lang.is_empty());
+        assert!(settings.preferred_subtitle_lang.is_empty());
+    }
+
+    #[test]
+    fn settings_without_player_preferences_still_load() {
+        // Settings JSON written before 1.0.1 must keep loading, with the
+        // new player preferences at their defaults.
+        let json = r#"{"autoplay":true,"maxHeight":720}"#;
+        let settings: Settings = serde_json::from_str(json).expect("old settings load");
+        assert_eq!(settings.max_height, 720);
+        assert_eq!(settings.playback_rate, 1.0);
+        assert_eq!(settings.resize_mode, "fit");
+    }
+
+    #[test]
+    fn settings_sanitized_restricts_player_preferences() {
+        for allowed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+            let settings = Settings {
+                playback_rate: allowed,
+                ..Settings::default()
+            }
+            .sanitized();
+            assert_eq!(settings.playback_rate, allowed);
+        }
+        let settings = Settings {
+            playback_rate: 3.0,
+            resize_mode: "bogus".to_string(),
+            preferred_audio_lang: format!("  {}  ", "x".repeat(100)),
+            preferred_subtitle_lang: " off ".to_string(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.playback_rate, 1.0);
+        assert_eq!(settings.resize_mode, "fit");
+        assert_eq!(settings.preferred_audio_lang.chars().count(), 32);
+        assert_eq!(settings.preferred_subtitle_lang, "off");
+
+        for mode in ["fit", "stretch", "zoom"] {
+            let settings = Settings {
+                resize_mode: mode.to_string(),
+                ..Settings::default()
+            }
+            .sanitized();
+            assert_eq!(settings.resize_mode, mode);
+        }
+    }
+
+    #[test]
+    fn settings_serialize_player_preferences_as_camel_case() {
+        let json = serde_json::to_value(Settings::default()).expect("settings serialize");
+        assert_eq!(json["playbackRate"], 1.0);
+        assert_eq!(json["resizeMode"], "fit");
+        assert_eq!(json["preferredAudioLang"], "");
+        assert_eq!(json["preferredSubtitleLang"], "");
     }
 
     #[test]

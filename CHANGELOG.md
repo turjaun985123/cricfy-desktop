@@ -7,6 +7,28 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-17
+
+### Added
+
+- Playback speed control (0.5×–2×) in the player bar, with
+  `<` / `>` shortcuts; the choice is remembered.
+- Resize modes — fit / stretch / zoom (`R` key or player-bar button);
+  the choice is remembered.
+- Audio and subtitle track selection when the stream offers them
+  (hls.js track lists; controls stay hidden otherwise). The preferred
+  language — including subtitles off — is remembered and re-applied
+  to later streams that offer it.
+- Mini-player toggle (`T` key or player-bar button): keeps the app
+  window always on top of other windows.
+- Quick-open a stream URL: the single-stream form can now play a
+  pasted HLS URL immediately, with saving as a channel optional
+  (unsaved streams can still be saved from the player).
+  `Ctrl/Cmd+O` jumps to the form. Channel name is now optional and
+  defaults to the stream host.
+- Channels "All" view groups channels under their category, with
+  sport-like categories (cricket, football, sports, …) first.
+
 ## [1.0.0] - 2026-12-17
 
 First public release: a cross-platform desktop app (Windows, macOS,
