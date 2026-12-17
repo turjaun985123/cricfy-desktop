@@ -90,9 +90,8 @@ fn xtream_playlist_url(server: &str, username: &str, password: &str) -> Result<S
     if username.is_empty() || password.is_empty() {
         return Err("enter both a username and a password".to_string());
     }
-    let parsed = reqwest::Url::parse(server).map_err(|_| {
-        "enter a valid server URL, for example http://example.com:8080".to_string()
-    })?;
+    let parsed = reqwest::Url::parse(server)
+        .map_err(|_| "enter a valid server URL, for example http://example.com:8080".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("the server URL must start with http:// or https://".to_string());
     }
@@ -104,8 +103,7 @@ fn xtream_playlist_url(server: &str, username: &str, password: &str) -> Result<S
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(
-            "put the username and password in their own fields, not in the server URL"
-                .to_string(),
+            "put the username and password in their own fields, not in the server URL".to_string(),
         );
     }
     Ok(format!(
