@@ -123,8 +123,8 @@ fn attr_value(attrs: &str, key: &str) -> Option<String> {
             let start = search_from + found;
             // Require a boundary before the key so a longer attribute
             // name ending in the key (e.g. `xtvg-name=`) cannot match.
-            let boundary = start == 0
-                || attrs[..start].ends_with(|ch: char| ch.is_whitespace() || ch == ',');
+            let boundary =
+                start == 0 || attrs[..start].ends_with(|ch: char| ch.is_whitespace() || ch == ',');
             if boundary {
                 let tail = &attrs[start + pattern.len()..];
                 if let Some(end) = tail.find(quote) {

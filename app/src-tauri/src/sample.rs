@@ -564,8 +564,16 @@ mod tests {
     #[test]
     fn sample_matches_have_displayable_fields() {
         for m in SampleMatchProvider.matches(0) {
-            assert!(!m.home_team.is_empty() && !m.away_team.is_empty(), "{}", m.id);
-            assert!(!m.home_short.is_empty() && !m.away_short.is_empty(), "{}", m.id);
+            assert!(
+                !m.home_team.is_empty() && !m.away_team.is_empty(),
+                "{}",
+                m.id
+            );
+            assert!(
+                !m.home_short.is_empty() && !m.away_short.is_empty(),
+                "{}",
+                m.id
+            );
             assert!(!m.start_label.is_empty(), "{}", m.id);
             assert!(!m.venue.is_empty(), "{}", m.id);
             assert!((-1..=1).contains(&m.day_offset), "{}", m.id);
