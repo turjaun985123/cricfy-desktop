@@ -1,0 +1,385 @@
+name: RE round 5 (dynamic v2 + full UI/TV/storage + native emulation + diff/security)
+
+# Round 5: Frida attach-after-launch census, full UI exploration,
+# TV/leanback, storage forensics shape, Unicorn native emulation,
+# 66-class clustering + SBOM exact, older-version hunt v2, security
+# surface deep. SHAPE only: no stream URLs, keys, tokens, config
+# values, backend hostnames; no TLS interception / pinning defeat /
+# anti-tamper bypass / repackaging. Redaction residual gate on every
+# artifact; never screenshots, never APK, never decompiled wholesale.
+# Retry: emulator jobs max 2 attempts for infra failure only.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "re/dynamic5.py"
+      - "re/frida_census5.js"
+      - "re/ui5.py"
+      - "re/tv5.py"
+      - "re/native5.py"
+      - "re/cluster5.py"
+      - "re/diff5.py"
+      - "re/security5.py"
+      - ".github/workflows/re5.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: re5-cricfy
+  cancel-in-progress: false
+
+env:
+  APK_URL: "https://cricfytvap.com.co/app/Crikfy_V7.5.apk"
+  APK_PATH: "work/Crikfy_V7.5.apk"
+  APK_EXPECTED_SIZE: "20168036"
+  APK_EXPECTED_SHA256: "43293f09dcd1a7090b9469305f90b46944fffaf440329c1b9e7876698b31b8ba"
+  FRIDA_VERSION: "16.7.19"
+
+jobs:
+  static:
+    name: Round 5 static (native emulation/clustering/SBOM/diff/security)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Java (Temurin 21)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Prepare directories
+        run: mkdir -p out/deep5 out/rea out/deep work tools
+      - name: Download APK and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "${APK_PATH}" "${APK_URL}"
+          actual_size="$(stat -c%s "${APK_PATH}")"
+          actual_sha="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          echo "size: ${actual_size} sha256: ${actual_sha}"
+          [ "${actual_size}" = "${APK_EXPECTED_SIZE}" ] || { echo "::error::APK size mismatch"; exit 1; }
+          [ "${actual_sha}" = "${APK_EXPECTED_SHA256}" ] || { echo "::error::APK SHA-256 mismatch"; exit 1; }
+      - name: Download JADX (latest release, recorded)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest -o work/jadx-release.json
+          jadx_url="$(python3 - <<'PY'
+          import json, sys
+          with open("work/jadx-release.json", encoding="utf-8") as fh:
+              release = json.load(fh)
+          print("jadx release:", release.get("tag_name"), file=sys.stderr)
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              if name.startswith("jadx-") and name.endswith(".zip") and "gui" not in name:
+                  print(asset["browser_download_url"]); break
+          else:
+              raise SystemExit("no jadx zip asset")
+          PY
+          )"
+          curl -fL --retry 3 --retry-delay 5 -o work/jadx.zip "${jadx_url}"
+          sha256sum work/jadx.zip | tee out/deep5/jadx-zip-sha256.txt
+          mkdir -p tools/jadx && unzip -q work/jadx.zip -d tools/jadx
+          chmod +x tools/jadx/bin/jadx || true
+          tools/jadx/bin/jadx --version || true
+      - name: JADX decompile (whole APK)
+        id: jadx
+        continue-on-error: true
+        timeout-minutes: 35
+        run: |
+          python3 re/jadx_run.py --jadx tools/jadx/bin/jadx --apk "${APK_PATH}" \
+            --out-dir out/jadx --rea-dir out/rea --deep-dir out/deep \
+            --threads 4 --heap 6g --attempt-timeout 1200 --total-deadline 1800
+          echo "sources: $(find out/jadx/sources -name '*.java' 2>/dev/null | wc -l) java files"
+      - name: Install unicorn + capstone (pinned)
+        id: pip-native
+        continue-on-error: true
+        run: |
+          python3 -m pip install --user "unicorn==2.0.1.post1" "capstone==5.0.3"
+          python3 -c "import unicorn, capstone; print('unicorn', unicorn.__version__, 'capstone', capstone.__version__)"
+      - name: Native emulation shape (Unicorn synthetic inputs)
+        id: native5
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          python3 re/native5.py --apk "${APK_PATH}" --out-dir out/deep5
+          head -n 120 out/deep5/native5.md || true
+      - name: Clustering 66 + SBOM exact
+        id: cluster5
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          python3 re/cluster5.py --apk "${APK_PATH}" --jadx-dir out/jadx --out-dir out/deep5
+          head -n 120 out/deep5/cluster5.md || true
+      - name: Older-version hunt v2 + diff
+        id: diff5
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          python3 re/diff5.py --apk "${APK_PATH}" --jadx-dir out/jadx \
+            --out-dir out/deep5 --tools-dir tools --work-dir work/diff5
+          head -n 120 out/deep5/diff5.md || true
+      - name: Security surface deep (static)
+        id: security5
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          python3 re/security5.py --apk "${APK_PATH}" --jadx-dir out/jadx --out-dir out/deep5
+          head -n 120 out/deep5/security5.md || true
+      - name: Redaction residual gate (in-script residual_scan)
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          fail = 0
+          for name in ("native5", "cluster5", "diff5", "security5"):
+              path = f"out/deep5/{name}.json"
+              if not os.path.exists(path):
+                  print(path, "MISSING"); continue
+              with open(path, encoding="utf-8") as fh:
+                  doc = json.load(fh)
+              scan = doc.get("residual_scan") or {}
+              total = scan.get("total")
+              clean = scan.get("clean", total == 0)
+              print(path, "residual_total=", total, "clean=", clean)
+              if not clean:
+                  fail = 1
+          sys.exit(fail)
+          PY
+      - name: Step summary
+        if: always()
+        env:
+          JADX_OUTCOME: ${{ steps.jadx.outcome }}
+          NATIVE5_OUTCOME: ${{ steps.native5.outcome }}
+          CLUSTER5_OUTCOME: ${{ steps.cluster5.outcome }}
+          DIFF5_OUTCOME: ${{ steps.diff5.outcome }}
+          SECURITY5_OUTCOME: ${{ steps.security5.outcome }}
+        run: |
+          {
+            echo "## RE round 5 static"
+            echo "| leg | outcome |"; echo "|---|---|"
+            echo "| jadx | ${JADX_OUTCOME} |"
+            echo "| native5 | ${NATIVE5_OUTCOME} |"
+            echo "| cluster5 | ${CLUSTER5_OUTCOME} |"
+            echo "| diff5 | ${DIFF5_OUTCOME} |"
+            echo "| security5 | ${SECURITY5_OUTCOME} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Upload round-5 static artifact (redacted, explicit files)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cricfy-re5-static-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/deep5/native5.json
+            out/deep5/native5.md
+            out/deep5/cluster5.json
+            out/deep5/cluster5.md
+            out/deep5/diff5.json
+            out/deep5/diff5.md
+            out/deep5/security5.json
+            out/deep5/security5.md
+            out/deep5/jadx-zip-sha256.txt
+      - name: Final gate (static outputs must exist)
+        if: always()
+        run: |
+          ok=1
+          for f in native5 cluster5 diff5 security5; do
+            [ -s "out/deep5/${f}.json" ] || { echo "::error::${f}.json missing"; ok=0; }
+          done
+          [ "$ok" = "1" ]
+
+  phone:
+    name: Round 5 phone emulator (dynamic v2 + full UI + storage + intent fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Prepare directories
+        run: mkdir -p out/ui5 out/tv-static out/security5-emu work tools
+      - name: Download APK and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "${APK_PATH}" "${APK_URL}"
+          actual_size="$(stat -c%s "${APK_PATH}")"
+          actual_sha="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          echo "size: ${actual_size} sha256: ${actual_sha}"
+          [ "${actual_size}" = "${APK_EXPECTED_SIZE}" ] || { echo "::error::APK size mismatch"; exit 1; }
+          [ "${actual_sha}" = "${APK_EXPECTED_SHA256}" ] || { echo "::error::APK SHA-256 mismatch"; exit 1; }
+      - name: Download frida-server (record SHA-256)
+        id: frida-server
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          url="https://github.com/frida/frida/releases/download/${FRIDA_VERSION}/frida-server-${FRIDA_VERSION}-android-x86_64.xz"
+          curl -fL --retry 3 -o work/frida-server.xz "${url}"
+          sha256sum work/frida-server.xz | tee out/frida-server-xz-sha256.txt
+          xz -dkc work/frida-server.xz > tools/frida-server
+          chmod +x tools/frida-server
+          sha256sum tools/frida-server | tee -a out/frida-server-xz-sha256.txt
+      - name: Install frida python client (pinned)
+        id: frida-pip
+        continue-on-error: true
+        run: |
+          python3 -m pip install --user "frida==${FRIDA_VERSION}"
+          python3 -c "import frida; print('frida client', frida.__version__)"
+      - name: Emulator dynamic + UI + storage + fuzz census
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
+          script: |
+            python3 re/dynamic5.py --apk work/Crikfy_V7.5.apk --out-dir out --package app.cricfy.tv --frida-server tools/frida-server || true
+            python3 re/ui5.py --apk work/Crikfy_V7.5.apk --out-dir out/ui5 --package app.cricfy.tv || true
+            python3 re/tv5.py --apk work/Crikfy_V7.5.apk --static-only --out-dir out/tv-static --package app.cricfy.tv || true
+            python3 re/security5.py --apk work/Crikfy_V7.5.apk --jadx-dir out/no-jadx --out-dir out/security5-emu --emulator --install --package app.cricfy.tv || true
+            ls -la out out/ui5 out/tv-static out/security5-emu || true
+      - name: Redaction residual gate (phone outputs)
+        if: always()
+        run: |
+          set +e
+          fail=0
+          for f in out/dynamic5.json out/dynamic5.md \
+                   out/dynamic5-logcat-redacted.txt out/dynamic5-hierarchy-shape.txt \
+                   out/ui5/ui5.json out/ui5/ui5.md \
+                   out/tv-static/tv5.json out/tv-static/tv5.md \
+                   out/security5-emu/security5.json out/security5-emu/security5.md; do
+            if [ -f "$f" ]; then
+              python3 re/redact4.py --check < "$f" > /dev/null
+              rc=$?
+              echo "$f residual-check rc=$rc"
+              [ "$rc" = "3" ] && fail=1
+            else
+              echo "$f MISSING"
+            fi
+          done
+          exit $fail
+      - name: Step summary
+        if: always()
+        env:
+          EMULATOR_OUTCOME: ${{ steps.emulator.outcome }}
+        run: |
+          {
+            echo "## RE round 5 phone"
+            echo "| leg | outcome |"; echo "|---|---|"
+            echo "| emulator census | ${EMULATOR_OUTCOME} |"
+            for f in out/dynamic5.json out/ui5/ui5.json out/tv-static/tv5.json out/security5-emu/security5.json; do
+              [ -f "$f" ] && echo "- $f present ($(stat -c%s "$f") bytes)" || echo "- $f MISSING"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Upload round-5 phone artifact (redacted text only, explicit files)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cricfy-re5-phone-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/dynamic5.json
+            out/dynamic5.md
+            out/dynamic5-logcat-redacted.txt
+            out/dynamic5-hierarchy-shape.txt
+            out/ui5/ui5.json
+            out/ui5/ui5.md
+            out/tv-static/tv5.json
+            out/tv-static/tv5.md
+            out/security5-emu/security5.json
+            out/security5-emu/security5.md
+            out/frida-server-xz-sha256.txt
+      - name: Final gate (phone outputs must exist)
+        if: always()
+        run: |
+          ok=1
+          [ -s out/dynamic5.json ] || { echo "::error::dynamic5.json missing"; ok=0; }
+          [ -s out/ui5/ui5.json ] || { echo "::error::ui5.json missing"; ok=0; }
+          [ "$ok" = "1" ]
+
+  tv:
+    name: Round 5 TV emulator (leanback shape census)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Prepare directories
+        run: mkdir -p out/tv work tools
+      - name: Download APK and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "${APK_PATH}" "${APK_URL}"
+          actual_size="$(stat -c%s "${APK_PATH}")"
+          actual_sha="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          echo "size: ${actual_size} sha256: ${actual_sha}"
+          [ "${actual_size}" = "${APK_EXPECTED_SIZE}" ] || { echo "::error::APK size mismatch"; exit 1; }
+          [ "${actual_sha}" = "${APK_EXPECTED_SHA256}" ] || { echo "::error::APK SHA-256 mismatch"; exit 1; }
+      - name: TV emulator leanback census
+        id: emulator
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: 34
+          target: android-tv
+          arch: x86
+          profile: tv_1080p
+          disable-animations: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
+          script: |
+            python3 re/tv5.py --apk work/Crikfy_V7.5.apk --out-dir out/tv --package app.cricfy.tv || true
+            ls -la out/tv || true
+      - name: TV static fallback (always, if dynamic produced nothing)
+        if: always()
+        run: |
+          if [ ! -s out/tv/tv5.json ]; then
+            echo "TV dynamic produced no output; running static-only census"
+            python3 re/tv5.py --apk "${APK_PATH}" --static-only --out-dir out/tv --package app.cricfy.tv || true
+          fi
+          ls -la out/tv || true
+      - name: Redaction residual gate (TV outputs)
+        if: always()
+        run: |
+          set +e
+          fail=0
+          for f in out/tv/tv5.json out/tv/tv5.md; do
+            if [ -f "$f" ]; then
+              python3 re/redact4.py --check < "$f" > /dev/null
+              rc=$?
+              echo "$f residual-check rc=$rc"
+              [ "$rc" = "3" ] && fail=1
+            else
+              echo "$f MISSING"
+            fi
+          done
+          exit $fail
+      - name: Upload round-5 TV artifact (redacted text only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cricfy-re5-tv-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/tv/tv5.json
+            out/tv/tv5.md
+      - name: Final gate (TV output must exist)
+        if: always()
+        run: |
+          [ -s out/tv/tv5.json ] || { echo "::error::tv5.json missing"; exit 1; }
