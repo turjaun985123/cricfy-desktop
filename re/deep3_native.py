@@ -308,7 +308,7 @@ class Elf:
             # ehsize/phentsize/phnum/shentsize/shnum/shstrndx.
             # e_shoff is at 0x28 (round 2 read 0x20 = e_phoff: the bug).
             vals = unpack_at(e + "HHIQQQIHHHHHH", data, 16)
-            sh_fmt, sh_min = e + "IIQQQIIQQ", 64
+            sh_fmt, sh_min = e + "IIQQQQIIQQ", 64
             ph_fmt, ph_min = e + "IIQQQQQQ", 56
         else:
             vals = unpack_at(e + "HHIIIIIHHHHHH", data, 16)

@@ -102,14 +102,14 @@ def program():
 def image_base_offset():
     try:
         return int(program().getImageBase().getOffset())
-    except Exception:
+    except:
         return 0
 
 
 def addr_offset(addr):
     try:
         return int(addr.getOffset()) - image_base_offset()
-    except Exception:
+    except:
         return None
 
 
@@ -129,20 +129,20 @@ def function_label(func):
         return None
     try:
         name = func.getName()
-    except Exception:
+    except:
         name = None
     if name and not name.startswith("FUN_") and not name.startswith("thunk_"):
         return name[:160]
     try:
         return "FUN_%s" % offset_hex(func.getEntryPoint())
-    except Exception:
+    except:
         return name
 
 
 def containing_function(addr):
     try:
         return function_manager().getFunctionContaining(addr)
-    except Exception:
+    except:
         return None
 
 
@@ -154,7 +154,7 @@ def refs_to(addr):
         while iterator.hasNext() and len(out) < MAX_REFS_PER_TARGET:
             ref = iterator.next()
             out.append(ref.getFromAddress())
-    except Exception:
+    except:
         pass
     return out
 
@@ -164,11 +164,11 @@ def pointer_size():
         size = int(program().getDefaultPointerSize())
         if size in (4, 8):
             return size
-    except Exception:
+    except:
         pass
     try:
         lang = program().getLanguageID().getIdAsString()
-    except Exception:
+    except:
         lang = ""
     if "64" in lang or "AARCH64" in lang:
         return 8
@@ -204,7 +204,7 @@ def census_functions(errors):
             sizes.append(size)
             largest.append((size, function_label(func),
                             offset_hex(func.getEntryPoint())))
-        except Exception:
+        except:
             continue
     sizes.sort()
     largest.sort(reverse=True)
@@ -272,11 +272,11 @@ def census_import_calls(errors):
                 target = None
                 try:
                     target = func.getThunkedFunction(True)
-                except Exception:
+                except:
                     target = None
                 if target is not None and target.isExternal():
                     add_refs(target.getName(), func.getEntryPoint())
-        except Exception:
+        except:
             continue
     by_category = {}
     imports = []
@@ -321,7 +321,7 @@ def read_c_string(memory, addr, cap):
             chars.append(chr(byte))
         else:
             return None  # no terminator within cap
-    except Exception:
+    except:
         return None
     if not chars:
         return None
@@ -332,7 +332,7 @@ def address_of(value):
     try:
         space = program().getAddressFactory().getDefaultAddressSpace()
         return space.getAddress(value)
-    except Exception:
+    except:
         return None
 
 
@@ -341,7 +341,7 @@ def read_pointer(memory, addr, ptr_size):
         if ptr_size == 8:
             return int(memory.getLong(addr)) & 0xFFFFFFFFFFFFFFFF
         return int(memory.getInt(addr)) & 0xFFFFFFFF
-    except Exception:
+    except:
         return None
 
 
@@ -365,7 +365,7 @@ def scan_native_method_tables(errors):
             name = block.getName() or ""
             start = block.getStart()
             size = int(block.getSize())
-        except Exception:
+        except:
             continue
         blocks_scanned.append(name)
         offset = 0
@@ -398,14 +398,14 @@ def scan_native_method_tables(errors):
                 continue
             try:
                 fn_block = memory.getBlock(fn_addr)
-            except Exception:
+            except:
                 fn_block = None
             if fn_block is None or not fn_block.isExecute():
                 continue
             fn_at = None
             try:
                 fn_at = function_manager().getFunctionAt(fn_addr)
-            except Exception:
+            except:
                 fn_at = None
             fn_containing = fn_at or containing_function(fn_addr)
             if fn_at is not None:
@@ -477,7 +477,7 @@ def scan_registernatives_calls(errors):
                         if obj.getClass().getSimpleName() == "Scalar":
                             if int(obj.getUnsignedValue()) == vtable_offset:
                                 hit = True
-                    except Exception:
+                    except:
                         continue
             if not hit:
                 continue
@@ -492,7 +492,7 @@ def scan_registernatives_calls(errors):
             })
             if len(candidates) >= MAX_LIST:
                 break
-        except Exception:
+        except:
             continue
     return {
         "vtable_index": 215,
@@ -509,12 +509,12 @@ def census_jni_registration(errors):
     result = {}
     try:
         result.update(scan_native_method_tables(errors))
-    except Exception as exc:
-        errors["jni_table_scan"] = repr(exc)[:500]
+    except:
+        errors["jni_table_scan"] = repr(sys.exc_info()[1])[:500]
     try:
         result.update(scan_registernatives_calls(errors))
-    except Exception as exc:
-        errors["jni_registernatives_scan"] = repr(exc)[:500]
+    except:
+        errors["jni_registernatives_scan"] = repr(sys.exc_info()[1])[:500]
     # Named JNI symbols, when present.
     jni_symbols = []
     try:
@@ -531,8 +531,8 @@ def census_jni_registration(errors):
                 })
             if len(jni_symbols) >= MAX_LIST:
                 break
-    except Exception as exc:
-        errors["jni_symbols"] = repr(exc)[:500]
+    except:
+        errors["jni_symbols"] = repr(sys.exc_info()[1])[:500]
     result["jni_symbols"] = jni_symbols
     return result
 
@@ -584,13 +584,13 @@ def census_string_xrefs(errors):
             try:
                 if data.hasStringValue():
                     value = data.getValue()
-            except Exception:
+            except:
                 value = None
             if value is None:
                 type_name = ""
                 try:
                     type_name = data.getDataType().getName() or ""
-                except Exception:
+                except:
                     type_name = ""
                 if "string" not in type_name.lower() \
                         and "char" not in type_name.lower():
@@ -599,7 +599,7 @@ def census_string_xrefs(errors):
             if value is None:
                 continue
             text = unicode(value)
-        except Exception:
+        except:
             continue
         if len(text) < 4:
             continue
@@ -641,7 +641,7 @@ def main():
     args = []
     try:
         args = list(getScriptArgs())
-    except Exception:
+    except:
         args = []
     out_path = args[0] if args else "ghidra-census.json"
     errors = {}
@@ -662,8 +662,8 @@ def main():
             "image_base_offset": image_base_offset(),
             "pointer_size": pointer_size(),
         }
-    except Exception as exc:
-        errors["program"] = repr(exc)[:500]
+    except:
+        errors["program"] = repr(sys.exc_info()[1])[:500]
 
     import_calls = {}
     sections = [
@@ -675,14 +675,14 @@ def main():
     for name, fn in sections:
         try:
             census[name] = fn()
-        except Exception as exc:
-            errors[name] = repr(exc)[:500]
+        except:
+            errors[name] = repr(sys.exc_info()[1])[:500]
             census[name] = {}
     import_calls = census.get("import_calls") or {}
     try:
         census["hash_flow"] = census_hash_flow(import_calls, errors)
-    except Exception as exc:
-        errors["hash_flow"] = repr(exc)[:500]
+    except:
+        errors["hash_flow"] = repr(sys.exc_info()[1])[:500]
         census["hash_flow"] = {}
 
     handle = open(out_path, "w")

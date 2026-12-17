@@ -959,7 +959,11 @@ def baksmali_section(java, jar, how, dexes, failed_records,
         smali_roots.append((dex["name"], root))
 
     for rec in failed_records:
-        parts = rec["package"].split(".") if rec["package"] else []
+        # JADX labels the default (unnamed) package "defpackage";
+        # baksmali writes those classes at the smali root.
+        parts = (rec["package"].split(".")
+                 if rec["package"] and rec["package"] != "defpackage"
+                 else [])
         candidates = [rec["simple_name"] + ".smali"]
         if "$" not in rec["simple_name"]:
             candidates.append(rec["simple_name"] + "$*.smali")

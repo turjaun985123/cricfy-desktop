@@ -308,9 +308,10 @@ def evidence_ids(resp):
     for path, node in _walk_dicts(resp):
         for key, value in node.items():
             lk = str(key).lower()
-            if (("evidence" in lk and "id" in lk) or lk in (
+            if ((("evidence" in lk and "id" in lk) or lk in (
                     "parent_id", "parent_evidence_id", "evidence_ref"))
-                    and isinstance(value, (str, int)) and str(value) not in found:
+                    and isinstance(value, (str, int))
+                    and str(value) not in found):
                 found.append(str(value)[:200])
     return found[:20]
 
