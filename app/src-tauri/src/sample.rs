@@ -359,7 +359,11 @@ fn build_match(template: &Template, session_elapsed_minutes: u64) -> Match {
         home_score,
         away_score,
         venue: template.venue.to_string(),
-        channel_ids: template.channel_ids.iter().map(|&id| id.to_string()).collect(),
+        channel_ids: template
+            .channel_ids
+            .iter()
+            .map(|&id| id.to_string())
+            .collect(),
         sample: true,
     }
 }
@@ -444,7 +448,11 @@ mod tests {
     use super::*;
 
     fn match_by_id(matches: &[Match], id: &str) -> Match {
-        matches.iter().find(|m| m.id == id).expect("sample match exists").clone()
+        matches
+            .iter()
+            .find(|m| m.id == id)
+            .expect("sample match exists")
+            .clone()
     }
 
     #[test]

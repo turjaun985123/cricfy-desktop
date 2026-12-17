@@ -60,7 +60,10 @@ mod tests {
     fn missing_file_yields_default() {
         let path = temp_file("does-not-exist.json");
         let settings: Settings = load_json(&path);
-        assert_eq!(settings.refresh_seconds, Settings::default().refresh_seconds);
+        assert_eq!(
+            settings.refresh_seconds,
+            Settings::default().refresh_seconds
+        );
     }
 
     #[test]

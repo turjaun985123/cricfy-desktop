@@ -130,8 +130,7 @@ fn save_user_channels(app: tauri::AppHandle, channels: Vec<Channel>) -> Result<(
     let channels: Vec<Channel> = channels
         .into_iter()
         .filter(|channel| {
-            channel.stream_url.starts_with("http://")
-                || channel.stream_url.starts_with("https://")
+            channel.stream_url.starts_with("http://") || channel.stream_url.starts_with("https://")
         })
         .collect();
     let path = data_file(&app, "user-channels.json")?;
