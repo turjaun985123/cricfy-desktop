@@ -24,7 +24,13 @@ on:
         type: string
   push:
     paths:
-      - "re/**"
+      - "re/bootstrap_jadx.py"
+      - "re/census.py"
+      - "re/deep.py"
+      - "re/deep3_*.py"
+      - "re/ghidra_census.py"
+      - "re/jadx_run.py"
+      - "re/rea_*.py"
       - ".github/workflows/re.yml"
 
 permissions:

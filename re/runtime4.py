@@ -35,6 +35,18 @@ steps[] and the run continues. Exit 0 unless the APK file is missing
 (or outputs cannot be written). Every subprocess has a timeout; a
 soft deadline skips optional steps so total runtime stays < ~12 min.
 
+System-dialog hygiene (CI run 50047211145: every hierarchy dump was
+the 'Pixel Launcher isn't responding' ANR dialog and cold-launch top
+was Chrome FirstRunActivity, so navigation saw no app labels):
+before cold launch, Chrome is disabled (pm disable-user, rc
+recorded), any system ANR/stopped dialog is dismissed, and HOME/BACK
+clears a foreign foreground. Before EVERY hierarchy capture the same
+dismissal runs -- tap Wait/Close app/OK only when the dialog title
+and button belong to a system package (never the app package, so an
+app ad/dialog can never be tapped) -- then wait for the app top
+activity (BACK out of Chrome/chooser, relaunch from launcher) and
+re-dump, bounded, until the texts are not the ANR dialog.
+
 Outputs: <out-dir>/runtime4.json + <out-dir>/runtime4.md
 
 Stdlib only.
@@ -109,6 +121,31 @@ NAV_TARGETS = [
     ("favourites", [r"favourites?", r"favorites?"]),
     ("playlists", [r"playlists?"]),
 ]
+# System-dialog dismissal: only these packages may own a tappable
+# ANR/stopped dialog. The app package is explicitly excluded in
+# _system_dialog, so an in-app ad or app dialog is never tapped.
+SYSTEM_DIALOG_PACKAGES = {
+    "android",
+    "com.android.systemui",
+    "com.google.android.apps.nexuslauncher",   # Pixel Launcher
+    "com.android.launcher3",
+    "com.android.launcher",
+}
+LAUNCHER_PACKAGES = (
+    "com.google.android.apps.nexuslauncher",
+    "com.android.launcher3",
+    "com.android.launcher",
+)
+SYSTEM_DIALOG_RE = re.compile(
+    r"isn[’']?t responding|is not responding|keeps stopping|"
+    r"has stopped|isn[’']?t working", re.IGNORECASE)
+# First dismissal prefers Wait (keeps the launcher alive); if the
+# dialog is still there on the next dump, Wait did not clear it, so
+# Close app goes first. OK is only ever tapped alongside an
+# ANR/stopped title from a system package.
+SYSTEM_DIALOG_BUTTONS_FIRST = ("wait", "close app", "ok")
+SYSTEM_DIALOG_BUTTONS_RETRY = ("close app", "wait", "ok")
+MAX_DIALOG_ATTEMPTS = 6        # bounded capture/dismiss/re-dump loop
 LOGCAT_KEYWORDS = [
     "dataf", ".dataf", "asset", "exoplayer", "media3", "okhttp",
     "firebase", "mintegral", "mbridge", "admaven", "webview",
@@ -151,6 +188,7 @@ class Runner:
             "steps": [],
             "screens": [],
             "navigation": [],
+            "system_dialogs": [],
         }
 
     # -- plumbing ------------------------------------------------------
@@ -338,9 +376,108 @@ class Runner:
         self.component = component
         return component
 
-    def launch(self, label):
-        """Cold-ish launch via resolved launcher component (am start -W
-        timing), monkey fallback. Returns launch record."""
+    @staticmethod
+    def _is_launcher_top(top):
+        return bool(top) and top.startswith(
+            tuple(pkg + "/" for pkg in LAUNCHER_PACKAGES))
+
+    def _keyevent(self, code, name, actions=None):
+        self.shell(f"input keyevent {code}", timeout=15)
+        if actions is not None:
+            actions.append(name)
+
+    def wait_for_app_top(self, timeout_s=18, wait_past_splash=True,
+                         allow_relaunch=True, label="wait"):
+        """Poll until the app package is the top activity.
+
+        A foreign foreground (Chrome FirstRun, a chooser, another
+        app) is backed out of, bounded; sitting on the launcher
+        after a launch attempt gets one relaunch. Splash counts as
+        the app but, when wait_past_splash, polling continues until
+        a non-splash app activity (e.g. MainActivity) or timeout,
+        so the following hierarchy capture sees real app texts."""
+        deadline = time.monotonic() + timeout_s
+        polls = backs = relaunches = idle_polls = 0
+        actions = []
+        last_top = None
+        while True:
+            polls += 1
+            last_top = self.top_activity()
+            if last_top and last_top.startswith(self.package + "/"):
+                if wait_past_splash and "splash" in last_top.lower() \
+                        and time.monotonic() < deadline:
+                    time.sleep(2)
+                    continue
+                return {"ok": True, "top_activity": last_top,
+                        "polls": polls, "actions": actions}
+            if time.monotonic() >= deadline:
+                break
+            if last_top and "/" in last_top \
+                    and not self._is_launcher_top(last_top) \
+                    and not last_top.startswith("com.android.systemui/") \
+                    and backs < 2:
+                # Chrome FirstRun / resolver / other app in front:
+                # BACK should return to the app (or the launcher,
+                # from where the relaunch below recovers).
+                self._keyevent(4, f"BACK_from_{last_top.split('/')[0]}",
+                               actions)
+                backs += 1
+                time.sleep(2)
+                continue
+            if allow_relaunch and relaunches < 1 and polls >= 2:
+                relaunches += 1
+                actions.append("relaunch_from_launcher_or_none")
+                self._start_app(f"{label}-wait-relaunch")
+                continue
+            # Launcher/systemui/nothing stays on top despite the
+            # relaunch: likely a system dialog overlay, which the
+            # capture loop dismisses -- don't burn the full deadline.
+            idle_polls += 1
+            if idle_polls >= 4:
+                break
+            time.sleep(2)
+        return {"ok": bool(last_top and last_top.startswith(
+                    self.package + "/")),
+                "top_activity": last_top, "polls": polls,
+                "actions": actions}
+
+    def prepare_for_cold_launch(self):
+        """Disable Chrome, dismiss system dialogs, clear any foreign
+        foreground (HOME/BACK) before the cold launch. Every rc and
+        action is recorded; failures are evidence, not fatal."""
+        record = {}
+        chrome = self.shell("pm disable-user com.android.chrome",
+                            timeout=30)
+        out = (chrome["stdout"] + chrome["stderr"]).strip().splitlines()
+        record["chrome_disable"] = {
+            "command": "pm disable-user com.android.chrome",
+            "rc": chrome["rc"], "timed_out": chrome["timed_out"],
+            "output_lines": [cap(ln, 200) for ln in out[-2:]],
+        }
+        _capture, cleanup = self._clean_capture(
+            "pre-cold-launch", expect_app=False, recover_to_app=False)
+        record["dialog_cleanup"] = cleanup
+        top = self.top_activity()
+        record["top_before_keys"] = top
+        keys = []
+        if top and not self._is_launcher_top(top) \
+                and not top.startswith(self.package + "/"):
+            self._keyevent(4, "BACK", keys)   # e.g. Chrome FirstRun
+            time.sleep(2)
+        self._keyevent(3, "HOME", keys)
+        time.sleep(1.5)
+        record["keys"] = keys
+        record["top_after_keys"] = self.top_activity()
+        self.report["system_prep"] = record
+        return {"chrome_disable_rc": chrome["rc"],
+                "dialog_taps": cleanup["dialog_tap_count"],
+                "top_after_keys": record["top_after_keys"]}
+
+    def _start_app(self, label):
+        """Fire the launcher intent (am start -W timing, monkey
+        fallback) and settle briefly. No top-activity waiting --
+        launch()/wait_for_app_top own that, so dialog recovery can
+        call this without recursion."""
         if not self.component:
             self.resolve_component()
         record = {"label": label, "component": self.component}
@@ -366,7 +503,17 @@ class Runner:
                 "-c android.intent.category.LAUNCHER 1", timeout=45)
             record["method"] = "monkey launcher (resolve-activity failed)"
             record["rc"] = res["rc"]
-        time.sleep(8)
+        time.sleep(2)
+        return record
+
+    def launch(self, label, wait_past_splash=True):
+        """Cold-ish launch, then wait (bounded) for the app top
+        activity -- backing out of Chrome/chooser or relaunching
+        from the launcher as needed -- before recording top/pid."""
+        record = self._start_app(label)
+        record["wait_for_app_top"] = self.wait_for_app_top(
+            timeout_s=18, wait_past_splash=wait_past_splash,
+            allow_relaunch=True, label=label)
         record["top_activity"] = self.top_activity()
         record["pid"] = self.pid()
         return record
@@ -405,10 +552,11 @@ class Runner:
 
     # -- hierarchy -------------------------------------------------------
 
-    def dump_hierarchy(self, label):
-        """uiautomator dump -> parse in memory -> TEXTS ONLY record.
-        Returns (screen_record, internal_nodes_for_tapping).
-        The raw XML is never written anywhere."""
+    def _capture_hierarchy(self):
+        """One raw uiautomator dump -> parse in memory -> TEXTS ONLY
+        screen fields + internal nodes for tapping. The raw XML is
+        never written anywhere. Callers go through _clean_capture /
+        dump_hierarchy, which dismiss system dialogs and re-dump."""
         self.shell("uiautomator dump /sdcard/window_dump.xml", timeout=20)
         res = self.shell("cat /sdcard/window_dump.xml", timeout=15)
         xml_text = res["stdout"]
@@ -416,18 +564,16 @@ class Runner:
             res = self.adb(["exec-out", "cat", "/sdcard/window_dump.xml"],
                            timeout=30)
             xml_text = res["stdout"]
-        screen = {"label": label, "top_activity": self.top_activity()}
+        screen = {}
         nodes = []
         if "<hierarchy" not in xml_text:
-            screen["error"] = "hierarchy dump unavailable"
-            self.report["screens"].append(screen)
-            return screen, nodes
+            return {"error": "hierarchy dump unavailable",
+                    "screen": screen, "nodes": nodes}
         try:
             root = ET.fromstring(xml_text)
         except ET.ParseError as exc:
-            screen["error"] = cap(f"hierarchy XML parse failed: {exc!r}")
-            self.report["screens"].append(screen)
-            return screen, nodes
+            return {"error": cap(f"hierarchy XML parse failed: {exc!r}"),
+                    "screen": screen, "nodes": nodes}
 
         texts, descs, rid_tails = [], [], []
         class_tails = collections.Counter()
@@ -486,6 +632,188 @@ class Runner:
             "resource_id_tails": list(dict.fromkeys(rid_tails))[
                 :MAX_RID_TAILS_PER_SCREEN],
         })
+        return {"error": None, "screen": screen, "nodes": nodes}
+
+    def _system_dialog(self, capture):
+        """Detect a system ANR/stopped dialog in a capture.
+
+        Returns {title, buttons:[node,...]} or None. Both the title
+        node and any button node must belong to a system package
+        (SYSTEM_DIALOG_PACKAGES) -- a node from the app package can
+        never qualify, so an in-app ad/app dialog is never tapped.
+        A package-less node qualifies only when no app-package node
+        is present at all (the dump is the top window; an app ad
+        would carry the app package) and, for buttons, only for the
+        unambiguous Wait/Close app labels, never a bare OK."""
+        nodes = capture.get("nodes") or []
+        app_present = any(n["package"] == self.package for n in nodes)
+
+        def system_owned(node, allow_bare_ok=True):
+            pkg = node["package"]
+            if pkg == self.package:
+                return False
+            if pkg in SYSTEM_DIALOG_PACKAGES:
+                return True
+            if not pkg and not app_present:
+                label = (node["text"] or node["desc"]).strip().lower()
+                return allow_bare_ok or label in ("wait", "close app")
+            return False
+
+        titles = [n for n in nodes
+                  if system_owned(n)
+                  and SYSTEM_DIALOG_RE.search(
+                      n["text"] or n["desc"] or "")]
+        if not titles:
+            return None
+        buttons = []
+        for node in nodes:
+            label = (node["text"] or node["desc"]).strip().lower()
+            if label in SYSTEM_DIALOG_BUTTONS_FIRST \
+                    and node["enabled"] \
+                    and system_owned(node, allow_bare_ok=False) \
+                    and self._bounds_center(node["tap_bounds"]):
+                buttons.append(node)
+        title = titles[0]["text"] or titles[0]["desc"]
+        return {"title": cap(title, 140), "buttons": buttons}
+
+    def _clean_capture(self, context, expect_app=True,
+                       recover_to_app=True):
+        """Capture, dismissing system dialogs and recovering the app
+        foreground, re-dumping until the texts are not an ANR dialog
+        (and, when expect_app, the app is top) or the bounded retry
+        budget runs out. Returns (capture, cleanup_record). A clean
+        first capture is reused as-is -- no extra dump is paid for
+        on the happy path, so navigation sees the app's own texts."""
+        cleanup = {"context": context, "attempts": 0, "clean": False,
+                   "dialog_detected": False, "dialog_titles": [],
+                   "dialog_taps": [], "dialog_tap_count": 0,
+                   "actions": [], "waits": [],
+                   "final_top_activity": None}
+        capture = {"error": "no capture attempted", "screen": {},
+                   "nodes": []}
+        relaunches = backs = 0
+        for attempt in range(MAX_DIALOG_ATTEMPTS):
+            cleanup["attempts"] = attempt + 1
+            capture = self._capture_hierarchy()
+            if capture["error"]:
+                cleanup["actions"].append(
+                    f"dump_error_retry_{attempt + 1}")
+                time.sleep(2)
+                continue
+            dialog = self._system_dialog(capture)
+            if dialog is not None:
+                cleanup["dialog_detected"] = True
+                if dialog["title"] not in cleanup["dialog_titles"]:
+                    cleanup["dialog_titles"].append(dialog["title"])
+                order = SYSTEM_DIALOG_BUTTONS_FIRST \
+                    if not cleanup["dialog_taps"] \
+                    else SYSTEM_DIALOG_BUTTONS_RETRY
+                button = None
+                for wanted in order:
+                    for node in dialog["buttons"]:
+                        label = (node["text"] or node["desc"]) \
+                            .strip().lower()
+                        if label == wanted:
+                            button = node
+                            break
+                    if button is not None:
+                        break
+                if button is not None:
+                    center = self._bounds_center(button["tap_bounds"])
+                    self.shell(f"input tap {center[0]} {center[1]}",
+                               timeout=15)
+                    tap = {"context": context, "attempt": attempt + 1,
+                           "button": cap(button["text"]
+                                         or button["desc"], 40),
+                           "button_package": button["package"] or None,
+                           "dialog_title": dialog["title"]}
+                    cleanup["dialog_taps"].append(tap)
+                    self.report["system_dialogs"].append(tap)
+                    time.sleep(2.5)
+                    continue
+                if backs < 2:
+                    # Dialog with no tappable system button: BACK.
+                    self._keyevent(4, "BACK_no_dialog_button",
+                                   cleanup["actions"])
+                    backs += 1
+                    time.sleep(2)
+                    continue
+                break
+            if not expect_app:
+                cleanup["clean"] = True
+                break
+            top = self.top_activity()
+            cleanup["final_top_activity"] = top
+            if top and top.startswith(self.package + "/"):
+                if "splash" in top.lower() \
+                        and not context.startswith("offline") \
+                        and attempt < 3:
+                    # App is front but still Splash (e.g. restarted
+                    # by a dialog dismissal): wait and re-dump so
+                    # navigation sees MainActivity texts, not Splash.
+                    cleanup["actions"].append("wait_past_splash")
+                    time.sleep(2.5)
+                    continue
+                cleanup["clean"] = True
+                break
+            if not recover_to_app:
+                # Observe-only capture (deep link): give the app a
+                # brief chance to come to front, but never BACK or
+                # relaunch away from whatever handling is shown.
+                if attempt < 2:
+                    cleanup["actions"].append("wait_for_app_top")
+                    time.sleep(2.5)
+                    continue
+                break
+            if top and "/" in top \
+                    and not self._is_launcher_top(top) \
+                    and not top.startswith("com.android.systemui/") \
+                    and backs < 2:
+                # Chrome FirstRun / chooser / other app in front.
+                self._keyevent(4, f"BACK_from_{top.split('/')[0]}",
+                               cleanup["actions"])
+                backs += 1
+                time.sleep(2)
+                cleanup["waits"].append(self.wait_for_app_top(
+                    timeout_s=6, wait_past_splash=False,
+                    allow_relaunch=False, label=context))
+                continue
+            if relaunches < 2:
+                # Launcher / systemui / nothing in front, or BACKs
+                # exhausted: HOME (if a foreign app is still up),
+                # then relaunch the app and wait for its top.
+                if top and not self._is_launcher_top(top):
+                    self._keyevent(3, "HOME_before_relaunch",
+                                   cleanup["actions"])
+                    time.sleep(1)
+                relaunches += 1
+                cleanup["actions"].append("relaunch_app")
+                self._start_app(f"{context}-dialog-recovery")
+                cleanup["waits"].append(self.wait_for_app_top(
+                    timeout_s=12, wait_past_splash=True,
+                    allow_relaunch=False, label=context))
+                continue
+            break
+        cleanup["dialog_tap_count"] = len(cleanup["dialog_taps"])
+        cleanup["relaunches"] = relaunches
+        cleanup["backs"] = backs
+        return capture, cleanup
+
+    def dump_hierarchy(self, label, expect_app=True,
+                       recover_to_app=True):
+        """Hierarchy capture with system-dialog dismissal first (see
+        _clean_capture). Returns (screen_record, nodes_for_tapping);
+        the screen carries its dialog_cleanup record as evidence."""
+        capture, cleanup = self._clean_capture(
+            label, expect_app=expect_app, recover_to_app=recover_to_app)
+        screen = {"label": label, "top_activity": self.top_activity(),
+                  "dialog_cleanup": cleanup}
+        cleanup["final_top_activity"] = screen["top_activity"]
+        if capture["error"]:
+            screen["error"] = capture["error"]
+            self.report["screens"].append(screen)
+            return screen, []
+        screen.update(capture["screen"])
         # Residual gate per screen: drop text fields if anything
         # secret-shaped survived redaction.
         scan = residual_scan({k: screen[k] for k in
@@ -497,7 +825,7 @@ class Runner:
             screen["resource_id_tails"] = []
             screen["texts_dropped_residual"] = True
         self.report["screens"].append(screen)
-        return screen, nodes
+        return screen, capture["nodes"]
 
     @staticmethod
     def _bounds_center(bounds):
@@ -535,7 +863,10 @@ class Runner:
                     {"target": target, "skipped": "tap/deadline budget"})
                 continue
             self.ensure_foreground()
-            _screen, nodes = self.dump_hierarchy(f"pre-nav:{target}")
+            # dump_hierarchy dismisses any system ANR dialog and
+            # recovers the app foreground first, so nodes here are
+            # the app's own (MainActivity) labels, not the dialog's.
+            pre_screen, nodes = self.dump_hierarchy(f"pre-nav:{target}")
             matched = self.find_and_tap(nodes, patterns)
             via_drawer = False
             if matched is None and target != "drawer":
@@ -548,7 +879,11 @@ class Runner:
                     matched = self.find_and_tap(nodes, patterns)
                     via_drawer = matched is not None
             entry = {"target": target, "found": matched is not None,
-                     "matched_label": matched, "via_drawer": via_drawer}
+                     "matched_label": matched, "via_drawer": via_drawer,
+                     "pre_nav_top_activity":
+                         pre_screen.get("top_activity"),
+                     "pre_nav_text_count":
+                         len(pre_screen.get("texts", []))}
             if matched is not None:
                 screen, _nodes = self.dump_hierarchy(f"nav:{target}")
                 entry["resulting_top_activity"] = screen["top_activity"]
@@ -564,6 +899,119 @@ class Runner:
                                   self.report["navigation"] if e.get("found")]}
 
     # -- network volumes (bytes only, never destinations) ---------------
+
+    @staticmethod
+    def _parse_netstats_detail(text, uid):
+        """Sum rb/tb buckets for one uid from `dumpsys netstats
+        detail` output (in memory only, never recorded raw).
+
+        The old grep for 'uid=<uid> ' matched only the header line;
+        the bucket lines that carry rb=/tb= follow it and contain
+        no uid, so hits were always 0 and uid_netstats was None.
+        This is a state machine instead: a uid header (variants:
+        uid=10123, uid="10123", uid: 10123, uid=-1 for device
+        totals) sets the current uid/set, and following bucket
+        lines (rb=/tb=, also rxBytes=/txBytes=, rx_bytes=/tx_bytes=)
+        count while that uid is current. A header with no buckets
+        yet (fresh install, no traffic) is a valid 0/0."""
+        uid_re = re.compile(r"(?i)\buid[=:\s\"']*(-?\d+)")
+        set_re = re.compile(r"\bset=([A-Za-z_]+)")
+        rx_re = re.compile(r"(?i)\b(?:rb|rx_?bytes)[=:\s]*(\d+)")
+        tx_re = re.compile(r"(?i)\b(?:tb|tx_?bytes)[=:\s]*(\d+)")
+        current_uid = None
+        current_set = None
+        rx = tx = buckets = 0
+        header_seen = False
+        sets_seen = set()
+        for line in text.splitlines():
+            m = uid_re.search(line)
+            if m:
+                current_uid = int(m.group(1))
+                sm = set_re.search(line)
+                current_set = sm.group(1) if sm else None
+                if current_uid == uid:
+                    header_seen = True
+            rxm = rx_re.search(line)
+            txm = tx_re.search(line)
+            if rxm and txm and current_uid == uid:
+                rx += int(rxm.group(1))
+                tx += int(txm.group(1))
+                buckets += 1
+                if current_set:
+                    sets_seen.add(current_set)
+        return {"rx_bytes": rx, "tx_bytes": tx, "buckets": buckets,
+                "header_seen": header_seen,
+                "sets_seen": sorted(sets_seen)}
+
+    def _uid_network(self):
+        """Uid byte volumes with recorded fallbacks, in order:
+        dumpsys netstats detail --uid, full dumpsys netstats detail,
+        /proc/uid_stat/<uid>/tcp_rcv+tcp_snd, /proc/net/xt_qtaguid.
+        Returns (uid_netstats_or_None, attempts) -- every attempt's
+        source/rc/outcome is recorded, success or not. The `source`
+        label is normalised so deltas only ever subtract like from
+        like (see _net_deltas)."""
+        attempts = []
+        if self.uid is None:
+            return None, [{"source": None, "ok": False,
+                           "detail": "uid unknown"}]
+        for command in (f"dumpsys netstats detail --uid {self.uid}",
+                        "dumpsys netstats detail"):
+            res = self.shell(command, timeout=45)
+            parsed = self._parse_netstats_detail(res["stdout"], self.uid)
+            # Header-only counts as a valid 0/0 only on a clean rc,
+            # so an unsupported --uid variant echoing the uid in an
+            # error cannot masquerade as zero traffic.
+            ok = parsed["buckets"] > 0 or \
+                (parsed["header_seen"] and res["rc"] == 0)
+            attempts.append({
+                "source": command, "rc": res["rc"],
+                "timed_out": res["timed_out"], "ok": ok,
+                "buckets": parsed["buckets"],
+                "header_seen": parsed["header_seen"]})
+            if ok:
+                return {"rx_bytes": parsed["rx_bytes"],
+                        "tx_bytes": parsed["tx_bytes"],
+                        "buckets": parsed["buckets"],
+                        "sets_seen": parsed["sets_seen"],
+                        "source": "dumpsys_netstats_detail"}, attempts
+        # Fallback: per-uid TCP counters (often unreadable on modern
+        # Android -- inaccessibility is recorded, not hidden).
+        res = self.shell(
+            f"cat /proc/uid_stat/{self.uid}/tcp_rcv "
+            f"/proc/uid_stat/{self.uid}/tcp_snd", timeout=15)
+        ints = re.findall(r"^\s*(\d+)\s*$", res["stdout"], re.M)
+        ok = res["rc"] == 0 and len(ints) >= 2
+        detail = None
+        if not ok:
+            lines = (res["stdout"] + res["stderr"]).strip().splitlines()
+            detail = cap(lines[0], 160) if lines else None
+        attempts.append({"source": "/proc/uid_stat/<uid>/tcp_rcv+tcp_snd",
+                         "rc": res["rc"], "ok": ok, "detail": detail})
+        if ok:
+            return {"rx_bytes": int(ints[0]), "tx_bytes": int(ints[1]),
+                    "buckets": None, "source": "proc_uid_stat_tcp"}, \
+                attempts
+        # Last resort: qtaguid stats (idx iface tag uid set rx_bytes
+        # rx_packets tx_bytes tx_packets ...), summed over ifaces/sets.
+        res = self.shell("cat /proc/net/xt_qtaguid/stats", timeout=20)
+        rx = tx = hits = 0
+        for line in res["stdout"].splitlines():
+            fields = line.split()
+            if len(fields) < 8 or fields[3] != str(self.uid):
+                continue
+            try:
+                rx += int(fields[5])
+                tx += int(fields[7])
+                hits += 1
+            except ValueError:
+                continue
+        attempts.append({"source": "/proc/net/xt_qtaguid/stats",
+                         "rc": res["rc"], "ok": hits > 0, "hits": hits})
+        if hits:
+            return {"rx_bytes": rx, "tx_bytes": tx, "buckets": hits,
+                    "source": "proc_net_xt_qtaguid"}, attempts
+        return None, attempts
 
     def network_snapshot(self, label):
         snap = {"label": label}
@@ -584,21 +1032,8 @@ class Runner:
             except ValueError:
                 continue
         snap["proc_net_dev"] = {"rx_bytes": rx, "tx_bytes": tx} if seen else None
-        snap["uid_netstats"] = None
-        if self.uid is not None:
-            res = self.shell(
-                f"dumpsys netstats detail | grep -m 100 'uid={self.uid} '",
-                timeout=45)
-            uid_rx = uid_tx = 0
-            hits = 0
-            for m in re.finditer(r"rb=(\d+).*?tb=(\d+)", res["stdout"]):
-                uid_rx += int(m.group(1))
-                uid_tx += int(m.group(2))
-                hits += 1
-            if hits:
-                snap["uid_netstats"] = {"rx_bytes": uid_rx,
-                                        "tx_bytes": uid_tx,
-                                        "buckets": hits}
+        snap["uid_netstats"], snap["uid_netstats_attempts"] = \
+            self._uid_network()
         self.report.setdefault("network", {})[label] = snap
         return snap
 
@@ -606,6 +1041,10 @@ class Runner:
     def _net_deltas(network):
         def delta(a, b, section):
             if not a or not b or not a.get(section) or not b.get(section):
+                return None
+            # Never subtract across sources (e.g. netstats totals vs
+            # /proc tcp-only counters): that delta would be fiction.
+            if a[section].get("source") != b[section].get("source"):
                 return None
             return {
                 "rx_bytes": b[section]["rx_bytes"] - a[section]["rx_bytes"],
@@ -857,7 +1296,9 @@ class Runner:
             time.sleep(2)
             self.shell(f"am force-stop {self.package}", timeout=20)
             time.sleep(1)
-            record["launch"] = self.launch("offline-relaunch")
+            # Offline the app may legitimately stay on Splash.
+            record["launch"] = self.launch("offline-relaunch",
+                                           wait_past_splash=False)
             screen, _nodes = self.dump_hierarchy("offline-relaunch")
             record["screen_label"] = screen["label"]
             record["screen_text_count"] = len(screen.get("texts", []))
@@ -907,7 +1348,10 @@ class Runner:
                                      out.splitlines() if "Error" in ln][:3]
         time.sleep(6)
         record["top_activity_after"] = self.top_activity()
-        screen, _nodes = self.dump_hierarchy("deeplink-test-hls")
+        # Dismiss system dialogs, but do not BACK/relaunch away from
+        # whatever handled the intent -- that handling is the evidence.
+        screen, _nodes = self.dump_hierarchy("deeplink-test-hls",
+                                             recover_to_app=False)
         record["screen_text_count"] = len(screen.get("texts", []))
         record["webview_present"] = screen.get("webview_present")
         self.shell("input keyevent 4", timeout=15)  # BACK out of player
@@ -936,6 +1380,9 @@ class Runner:
                   lambda: self.network_snapshot("baseline_after_install"))
         self.step("logcat_clear",
                   lambda: {"rc": self.adb(["logcat", "-c"], timeout=20)["rc"]})
+        # Chrome off, system ANR dialog dismissed, foreign foreground
+        # cleared -- before the cold launch, not after it is buried.
+        self.step("system_prep", self.prepare_for_cold_launch)
 
         def cold_launch():
             record = self.launch("cold-launch")
@@ -986,6 +1433,7 @@ def render_md(report):
     deep = report.get("deep_link", {})
     files = report.get("files", {})
     dataf = report.get("dataf_runtime", {})
+    prep = report.get("system_prep", {})
     net = report.get("network", {}).get("deltas", {})
     lines = [
         "# Cricfy runtime census (round 4, slice A)",
@@ -1009,6 +1457,10 @@ def render_md(report):
         f"- Launcher: `{launch.get('component')}`, am-start total "
         f"{launch.get('total_time_ms')} ms, top after launch "
         f"`{launch.get('top_activity')}`",
+        f"- System prep: Chrome disable rc="
+        f"{(prep.get('chrome_disable') or {}).get('rc')}, "
+        f"system-dialog taps={len(report.get('system_dialogs', []))} "
+        f"{report.get('system_dialogs')}",
         f"- Permissions: {len(perms.get('requested', []))} requested, "
         f"{len(perms.get('granted', []))} granted "
         f"{perms.get('granted')}",
@@ -1052,6 +1504,13 @@ def render_md(report):
             f"{screen.get('webview_present')}")
         if screen.get("error"):
             lines.append(f"  - error: {screen['error']}")
+        cleanup = screen.get("dialog_cleanup") or {}
+        if cleanup.get("dialog_taps") or cleanup.get("actions"):
+            lines.append(
+                f"  - dialog cleanup: attempts={cleanup.get('attempts')} "
+                f"clean={cleanup.get('clean')} "
+                f"taps={cleanup.get('dialog_taps')} "
+                f"actions={cleanup.get('actions')}")
         texts = screen.get("texts", [])
         if texts:
             lines.append("  - texts: " + " | ".join(texts[:40]))

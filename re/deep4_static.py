@@ -4,8 +4,12 @@
 Legs, each isolated -- a failing leg records its error and the rest
 still write; exit 0 unless the main (v7.5) APK is missing/not a zip:
 
-  1. version_diff    fetch the older-build source page, extract .apk
-                     href candidates, download the older APK (bounded
+  1. version_diff    fetch the older-build source pages (several, in
+                     order), extract APK/download candidates broadly
+                     (href/src/data-* attributes, JSON-LD contentUrl,
+                     .apk / /download / wp-content/uploads paths and
+                     file-host links, shape only in output), download
+                     at most 3 candidates total (bounded
                      size/timeout, into the work dir, deleted after
                      analysis, never committed), parse its manifest
                      (jadx resources if available, else a stdlib
@@ -20,9 +24,15 @@ still write; exit 0 unless the main (v7.5) APK is missing/not a zip:
                      mirror page is not the vendor, so same-package /
                      same-signer is evidence, not proof of provenance.
   2. sdk_sbom        exact dependency versions where provable from the
-                     APK + jadx tree: META-INF/*.version files, maven
-                     pom.properties, named version constants inside the
-                     dependency's own package. Unknown stays unknown.
+                     APK + jadx tree: *.version files (META-INF, assets,
+                     jadx resources), maven pom.properties, BuildConfig
+                     and named version constants inside the dependency's
+                     own package, resource/asset strings naming the SDK
+                     next to a version, MANIFEST.MF, kotlin_module /
+                     @Metadata versions. Presence also counts manifest
+                     meta-data names, manifest component class prefixes,
+                     dex string markers, source imports and
+                     META-INF/services. Unknown stays unknown.
   3. clustering_v3   for the defpackage classes round-3 clustering_v2
                      left unassigned (baseline 3,199/4,272 assigned,
                      1,073 unassigned): method-shape / API-vocabulary /
@@ -98,7 +108,13 @@ BASELINE_TOTAL = 4272
 BASELINE_ASSIGNED = 3199
 BASELINE_UNASSIGNED = 1073
 KNOWN_V75_SIGNER_PREFIX = "42d56eca"
-DEFAULT_OLDER_PAGE = "https://www.cricfy.cricket/download/"
+DEFAULT_OLDER_PAGES = [
+    "https://www.cricfy.cricket/download/",
+    "https://www.cricfy.football/",
+    "https://cricfyapp.pk/https-cricfyapp-pk-cricfy-tv-v6-6-apk/",
+    "https://cricfy.to/",
+]
+DEFAULT_OLDER_PAGE = DEFAULT_OLDER_PAGES[0]
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) cricfy-re-deep4-static/1.0"
 
 
@@ -935,15 +951,266 @@ def census_diff(first, second):
 # --------------------------------------------------------------------------
 
 class HrefExtractor(html.parser.HTMLParser):
+    """Collect candidate-bearing attribute values + JSON-LD script text.
+
+    href/src/action/poster and every data-* attribute are taken as-is;
+    any other attribute is taken only when its value already looks like
+    a download reference (.apk / wp-content/uploads), which catches
+    onclick-style handlers without harvesting the whole page."""
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.hrefs = []
+        self.refs = []          # (value, attr_source)
+        self.json_ld = []       # raw <script type="application/ld+json">
+        self._in_json_ld = False
+        self._json_ld_buf = []
 
     def handle_starttag(self, tag, attrs):
+        attr_map = {}
         for key, value in attrs:
-            if key.lower() in ("href", "src", "data-href", "data-url") \
-                    and value:
-                self.hrefs.append(value.strip())
+            if not value:
+                continue
+            key = key.lower()
+            attr_map[key] = value
+            if key in ("href", "src", "action", "poster") \
+                    or key.startswith("data-"):
+                self.refs.append((value.strip(), key))
+            elif ".apk" in value.lower() \
+                    or "wp-content/uploads" in value.lower():
+                self.refs.append((value.strip(), key))
+        if tag == "script" and "ld+json" in (
+                attr_map.get("type") or "").lower():
+            self._in_json_ld = True
+            self._json_ld_buf = []
+
+    def handle_data(self, data):
+        if self._in_json_ld:
+            self._json_ld_buf.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._in_json_ld:
+            self.json_ld.append("".join(self._json_ld_buf))
+            self._in_json_ld = False
+            self._json_ld_buf = []
+
+
+# File-host link shapes: candidates, but the host is shape-only in
+# output (candidate and, for these hosts, final download host alike).
+# Stored as (name, tld) pairs, joined at import.
+FILE_HOST_SUFFIXES = tuple(
+    name + "." + tld for name, tld in (
+        ("drive.google", "com"), ("docs.google", "com"),
+        ("drive.usercontent.google", "com"), ("mediafire", "com"),
+        ("mega", "nz"), ("mega.co", "nz"), ("dropbox", "com"),
+        ("dropboxusercontent", "com"), ("onedrive.live", "com"),
+        ("1drv", "ms"), ("box", "com"), ("pixeldrain", "com"),
+        ("gofile", "io"), ("file", "io"), ("upload", "ee"),
+        ("zippyshare", "com"), ("sendspace", "com"),
+        ("wetransfer", "com"), ("transfer", "sh"),
+        ("userscloud", "com"), ("solidfiles", "com"),
+    ))
+_STATIC_EXTS = (".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif",
+                ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf",
+                ".eot", ".mp4", ".webm", ".mp3", ".xml", ".json",
+                ".txt", ".pdf")
+_CONTENT_URL_RE = re.compile(
+    r"""["'](?:contentUrl|downloadUrl)["']\s*:\s*["']([^"']+)["']""")
+_RAW_REL_RE = re.compile(
+    r"""["']([^"'\s]*(?:\.apk|wp-content/uploads|/download)[^"'\s]*)["']""",
+    re.IGNORECASE)
+
+
+def _is_file_host(host):
+    host = (host or "").lower()
+    return any(host == suffix or host.endswith("." + suffix)
+               for suffix in FILE_HOST_SUFFIXES)
+
+
+def _json_ld_refs(script_texts):
+    """contentUrl/downloadUrl/url values from JSON-LD blocks; regex
+    backstop when a block is not valid JSON."""
+    refs = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("contentUrl", "downloadUrl") \
+                        and isinstance(value, str):
+                    refs.append((value, "json-ld-" + key))
+                elif key in ("url", "@id") and isinstance(value, str):
+                    refs.append((value, "json-ld"))
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for text in script_texts:
+        try:
+            walk(json.loads(text))
+        except (ValueError, TypeError):
+            for value in _CONTENT_URL_RE.findall(text):
+                refs.append((value.replace("\\/", "/"), "json-ld"))
+    return refs
+
+
+def _classify_candidate(url, attr_source):
+    """(kind, score) for a possible APK download URL, else None.
+
+    Broader than '.apk hrefs': wp-content/uploads paths, /download
+    paths, file-host links and JSON-LD contentUrls all qualify, ranked
+    below a direct .apk. Static assets and bare navigation pages do
+    not."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    path = urllib.parse.unquote(parts.path or "/")
+    lower = path.lower()
+    query = urllib.parse.unquote(parts.query or "").lower()
+    basename = lower.rsplit("/", 1)[-1]
+    if lower.endswith(_STATIC_EXTS):
+        return None
+    if ".apk" in query and not lower.endswith((".html", ".htm")):
+        kind, score = "apk-in-query", 90
+    elif lower.endswith(".apk"):
+        kind, score = "apk-direct", 100
+    elif "wp-content/uploads" in lower:
+        kind, score = "wp-content-uploads", 80
+    elif _is_file_host(parts.hostname):
+        kind, score = "file-host", 70
+    elif attr_source.startswith("json-ld"):
+        kind, score = "json-ld-content-url", 60
+    elif "/download" in lower or basename.startswith("download"):
+        # A bare /download landing page (no query, no file extension)
+        # usually renders links rather than serving the file: keep it
+        # as a last resort, far below anything file-shaped.
+        bare = lower.rstrip("/") in ("/download", "/downloads") \
+            or basename in ("download", "downloads")
+        kind = "download-path"
+        score = 25 if bare and not parts.query else 45
+    elif "download" in query:
+        kind, score = "download-query", 40
+    else:
+        return None
+    if lower in ("/", ""):
+        return None
+    if basename.endswith((".html", ".htm", ".php")) \
+            and "download" not in basename \
+            and kind == "json-ld-content-url":
+        return None
+    if "cric" in lower:
+        score += 10
+    if re.search(r"v?\d+\.\d+", basename):
+        score += 5
+    if attr_source.startswith("json-ld"):
+        score += 5
+    if basename.endswith((".zip", ".xapk", ".apks")):
+        score -= 20
+    return kind, score
+
+
+def _rewrite_file_host_url(url):
+    """Deterministic direct-download rewrites for landing-page shapes
+    (Drive file view, Dropbox share). Internal only: the URL itself is
+    never emitted. Other hosts (e.g. MediaFire landing pages) are left
+    as-is and will simply fail the APK check."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host = (parts.hostname or "").lower()
+    labels = host.split(".")
+    if labels[:1] == ["drive"] and labels[-2:] == ["google", "com"]:
+        match = re.search(r"/file/d/([\w-]{10,})", parts.path)
+        if not match:
+            ids = urllib.parse.parse_qs(parts.query).get("id") or []
+            match = re.match(r"([\w-]{10,})$", ids[0]) if ids else None
+        if match:
+            return urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, "/uc",
+                 "export=download&id=" + match.group(1), ""))
+    if "dropbox" in labels:
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        if query.get("dl") != "1" and ("/s/" in parts.path
+                                       or "/scl/fi/" in parts.path):
+            query["dl"] = "1"
+            return urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, parts.path,
+                 urllib.parse.urlencode(query), ""))
+    return url
+
+
+def _extract_page_candidates(body_text, base_url, source_page_urls):
+    """All download candidates on one page, deduped by URL.
+    Returns [{url, kind, kinds, score, attr_source}] in page order."""
+    parser = HrefExtractor()
+    try:
+        parser.feed(body_text)
+    except Exception:
+        pass
+    refs = list(parser.refs)
+    refs += _json_ld_refs(parser.json_ld)
+    for value in _CONTENT_URL_RE.findall(body_text)[:200]:
+        refs.append((value.replace("\\/", "/"), "json-ld"))
+    for value in URL_IN_STRING_RE.findall(body_text)[:2000]:
+        refs.append((value, "raw-url"))
+    for value in _RAW_REL_RE.findall(body_text)[:500]:
+        refs.append((value, "raw-relative"))
+    source_keys = set()
+    for page in source_page_urls:
+        p = urllib.parse.urlsplit(page)
+        source_keys.add(((p.hostname or "").lower(),
+                         (p.path or "/").rstrip("/") or "/"))
+    by_url = {}
+    order = []
+    for raw, attr_source in refs:
+        if not raw or len(raw) > 2048:
+            continue
+        value = raw.replace("&amp;", "&").strip().strip("\"'")
+        # Attribute values that embed a URL in JS (onclick etc.):
+        # pull the URL-shaped token out before resolving.
+        embedded = URL_IN_STRING_RE.search(value)
+        if embedded and not value.lower().startswith(("http://",
+                                                      "https://", "/",
+                                                      ".")):
+            value = embedded.group(0)
+        absolute = urllib.parse.urljoin(base_url, value)
+        absolute = urllib.parse.urldefrag(absolute)[0]
+        classified = _classify_candidate(absolute, attr_source)
+        if not classified:
+            continue
+        kind, score = classified
+        parts = urllib.parse.urlsplit(absolute)
+        kinds = [kind]
+        if "wp-content/uploads" in (parts.path or "").lower() \
+                and "wp-content-uploads" not in kinds:
+            kinds.append("wp-content-uploads")
+        if _is_file_host(parts.hostname) and "file-host" not in kinds:
+            kinds.append("file-host")
+        # Never 'download' one of the source pages themselves (the
+        # v6.6 slug page, a /download landing, ...): HTML, not an APK.
+        if kind != "apk-direct" and (
+                ((parts.hostname or "").lower(),
+                 (parts.path or "/").rstrip("/") or "/") in source_keys):
+            continue
+        absolute = _rewrite_file_host_url(absolute)
+        if absolute in by_url:
+            entry = by_url[absolute]
+            for extra_kind in kinds:
+                if extra_kind not in entry["kinds"]:
+                    entry["kinds"].append(extra_kind)
+            if score > entry["score"]:
+                entry.update(kind=kind, score=score,
+                             attr_source=attr_source)
+            continue
+        entry = {"url": absolute, "kind": kind, "kinds": kinds,
+                 "score": score, "attr_source": attr_source}
+        by_url[absolute] = entry
+        order.append(entry)
+    return order
 
 
 def _http_get_capped(url, cap_bytes, timeout):
@@ -1052,90 +1319,156 @@ def jadx_manifest(apk_path, tools_dir, work_dir, timeout):
 
 
 def version_diff_leg(args, v75_census, v75_manifest, v75_signer, work_dir):
-    out = {"older_page_url_host": None, "attempts": [],
-           "conclusion_limits": []}
-    page_url = args.older_page_url
-    try:
-        page_host = urllib.parse.urlsplit(page_url).hostname
-    except ValueError:
-        page_host = None
-    # Source-page domain is provenance evidence: named on purpose.
-    out["older_page_host"] = page_host
-    out["older_page_path_shape"] = d3s.path_shape(
-        urllib.parse.urlsplit(page_url).path) if page_host else None
+    out = {"attempts": [], "conclusion_limits": [], "source_pages": []}
+    # Explicit --older-page-url (repeatable) overrides the default
+    # ordered source-page list; otherwise every default page is tried.
+    raw_pages = getattr(args, "older_page_url", None)
+    if isinstance(raw_pages, str):
+        page_urls = [raw_pages]
+    elif raw_pages:
+        page_urls = list(raw_pages)
+    else:
+        page_urls = list(DEFAULT_OLDER_PAGES)
+    # Source-page domains are provenance evidence: named on purpose.
+    # Paths stay shape-only. older_page_host/_path_shape keep the
+    # first page for backward compatibility.
+    first = urllib.parse.urlsplit(page_urls[0]) if page_urls else None
+    out["older_page_host"] = first.hostname if first else None
+    out["older_page_path_shape"] = d3s.path_shape(first.path) \
+        if first and first.hostname else None
+    out["older_page_hosts"] = [
+        urllib.parse.urlsplit(u).hostname for u in page_urls]
+    out["source_page_count"] = len(page_urls)
     cap = args.max_older_mb * 1024 * 1024
 
-    # --- fetch source page, extract .apk candidates -------------------
-    try:
-        status, final_url, body, ctype = _http_get_capped(
-            page_url, 4 * 1024 * 1024, args.older_timeout)
-    except Exception as exc:
-        out["page_fetch"] = {"ok": False, "error_kind": type(exc).__name__,
-                             "error": str(exc)[:300]}
-        out["verdict"] = "inconclusive: older source page unreachable"
-        out["conclusion_limits"].append(
-            "no older build obtained; version lineage untested")
-        return out
-    final_host = urllib.parse.urlsplit(final_url).hostname
-    out["page_fetch"] = {
-        "ok": True, "http_status": status, "content_type": ctype,
-        "body_bytes_capped": len(body),
-        "final_host": final_host,
-        "redirected_off_page_host": final_host != page_host,
-    }
-    parser = HrefExtractor()
-    try:
-        parser.feed(body.decode("utf-8", "replace"))
-    except Exception:
-        pass
-    # Regex backstop for hrefs the parser missed (JS strings etc.).
-    raw_hrefs = parser.hrefs + re.findall(
-        r"""https?://[^\s"'<>]+\.apk(?:\?[^\s"'<>]*)?""",
-        body.decode("utf-8", "replace"), re.IGNORECASE)
-    candidates = []
-    seen = set()
-    for href in raw_hrefs:
-        absolute = urllib.parse.urljoin(final_url, href)
-        path = urllib.parse.urlsplit(absolute).path
-        if not path.lower().endswith(".apk"):
+    # --- fetch every source page in order, extract candidates ---------
+    # A dead/gated page no longer ends the leg: record it and move on.
+    # Candidates are pooled across pages, deduped by URL, then ranked
+    # by kind strength with page order as tiebreak; at most 3 download
+    # attempts total across all pages (below).
+    pooled = {}     # url -> candidate dict (+ page provenance)
+    reachable = 0
+    for page_index, page_url in enumerate(page_urls):
+        page_parts = urllib.parse.urlsplit(page_url)
+        page_host = page_parts.hostname
+        record = {"page_index": page_index, "host": page_host,
+                  "path_shape": d3s.path_shape(page_parts.path)
+                  if page_host else None,
+                  "candidate_count": 0, "new_candidate_count": 0,
+                  "candidate_kinds": {}}
+        try:
+            status, final_url, body, ctype = _http_get_capped(
+                page_url, MAX_SOURCE_BYTES, args.older_timeout)
+        except Exception as exc:
+            record.update(ok=False, error_kind=type(exc).__name__,
+                          error=str(exc)[:300])
+            out["source_pages"].append(record)
             continue
-        if absolute in seen:
-            continue
-        seen.add(absolute)
-        candidates.append(absolute)
-    # Prefer app-named candidates, keep page order otherwise.
-    candidates.sort(key=lambda u: (0 if "cric" in
-                                   Path(urllib.parse.urlsplit(u).path)
-                                   .name.lower() else 1))
+        reachable += 1
+        final_host = urllib.parse.urlsplit(final_url).hostname
+        record.update(
+            ok=True, http_status=status, content_type=ctype,
+            body_bytes_capped=len(body),
+            body_truncated_possible=len(body) > MAX_SOURCE_BYTES,
+            final_host=final_host,
+            redirected_off_page_host=final_host != page_host)
+        page_candidates = _extract_page_candidates(
+            body.decode("utf-8", "replace"), final_url, page_urls)
+        record["candidate_count"] = len(page_candidates)
+        record["candidate_kinds"] = capped(collections.Counter(
+            c["kind"] for c in page_candidates), 10)
+        record["candidate_host_shapes"] = capped(collections.Counter(
+            host_shape(urllib.parse.urlsplit(c["url"]).hostname or "")
+            for c in page_candidates), 10)
+        for cand in page_candidates:
+            existing = pooled.get(cand["url"])
+            if existing is None:
+                pooled[cand["url"]] = {
+                    **cand, "page_index": page_index,
+                    "page_host": page_host,
+                    "source_page_indices": [page_index]}
+                record["new_candidate_count"] += 1
+            else:
+                if page_index not in existing["source_page_indices"]:
+                    existing["source_page_indices"].append(page_index)
+                for kind in cand["kinds"]:
+                    if kind not in existing["kinds"]:
+                        existing["kinds"].append(kind)
+                if cand["score"] > existing["score"]:
+                    existing.update(kind=cand["kind"],
+                                    score=cand["score"],
+                                    attr_source=cand["attr_source"])
+        out["source_pages"].append(record)
+    out["source_pages_reachable"] = reachable
+    # Backward-compatible fetch summary (per-page detail above).
+    out["page_fetch"] = {"ok": reachable > 0,
+                         "pages_tried": len(page_urls),
+                         "pages_reachable": reachable}
+    candidates = sorted(pooled.values(),
+                        key=lambda c: (-c["score"], c["page_index"]))
     out["apk_candidate_count"] = len(candidates)
+    out["apk_candidate_kind_counts"] = capped(collections.Counter(
+        c["kind"] for c in candidates), 10)
     out["apk_candidate_host_shapes"] = capped(collections.Counter(
-        host_shape(urllib.parse.urlsplit(u).hostname or "")
-        for u in candidates), 10)
+        host_shape(urllib.parse.urlsplit(c["url"]).hostname or "")
+        for c in candidates), 10)
     out["apk_candidate_basenames_shape"] = [
-        entry_name_or_shape(Path(urllib.parse.urlsplit(u).path).name)
-        for u in candidates[:10]]
+        entry_name_or_shape(Path(urllib.parse.urlsplit(c["url"]).path).name)
+        for c in candidates[:10]]
+    out["apk_candidates_top"] = [{
+        "kind": c["kind"], "kinds": c["kinds"], "score": c["score"],
+        "attr_source": c["attr_source"],
+        "source_page_index": c["page_index"],
+        "source_page_host": c["page_host"],
+        "source_page_indices": c["source_page_indices"],
+        "host_shape": host_shape(
+            urllib.parse.urlsplit(c["url"]).hostname or ""),
+        "basename_shape": entry_name_or_shape(
+            Path(urllib.parse.urlsplit(c["url"]).path).name),
+    } for c in candidates[:10]]
     if not candidates:
-        out["verdict"] = ("inconclusive: source page reachable but no "
-                          ".apk href candidates found")
+        out["verdict"] = (
+            f"inconclusive: {len(page_urls)} source page(s) tried, "
+            f"{reachable} reachable, but no APK/download candidates "
+            "found on any of them")
         out["conclusion_limits"].append(
-            "page may render download links via JS or gate them; "
-            "static HTML extraction found none")
+            "pages may render download links via JS or gate them; "
+            "static HTML extraction (href/src/data-*, JSON-LD "
+            "contentUrl, .apk//download/wp-content/uploads/file-host "
+            "shapes) found none; no older build obtained, version "
+            "lineage untested")
         return out
 
-    # --- download candidates (bounded tries) until a real APK ---------
+    # --- download candidates: at most 3 attempts total across pages ---
     older_path = Path(work_dir) / "older.apk"
     chosen = None
-    for idx, url in enumerate(candidates[:3]):
+    for idx, cand in enumerate(candidates[:3]):
+        url = cand["url"]
         attempt = {"candidate_index": idx,
+                   "candidate_kind": cand["kind"],
+                   "candidate_kinds": cand["kinds"],
+                   "candidate_attr_source": cand["attr_source"],
+                   "source_page_index": cand["page_index"],
+                   "source_page_host": cand["page_host"],
                    "candidate_host_shape": host_shape(
-                       urllib.parse.urlsplit(url).hostname or "")}
+                       urllib.parse.urlsplit(url).hostname or ""),
+                   "candidate_basename_shape": entry_name_or_shape(
+                       Path(urllib.parse.urlsplit(url).path).name)}
         result = _download_capped(url, older_path, cap, args.older_timeout)
         attempt.update({k: v for k, v in result.items()
                         if k != "final_url"})
         if result.get("ok"):
             final = urllib.parse.urlsplit(result["final_url"])
             # Final download host named (provenance); path redacted.
-            attempt["final_download_host"] = final.hostname
+            # File hosts are the exception: shape only in output.
+            if _is_file_host(final.hostname):
+                attempt["final_download_host"] = None
+                attempt["final_download_host_shape"] = host_shape(
+                    final.hostname or "")
+            else:
+                attempt["final_download_host"] = final.hostname
+                attempt["final_download_host_shape"] = host_shape(
+                    final.hostname or "")
             attempt["final_path_shape"] = d3s.path_shape(final.path)
             attempt["is_zip"] = zipfile.is_zipfile(older_path)
             if attempt["is_zip"]:
@@ -1170,7 +1503,12 @@ def version_diff_leg(args, v75_census, v75_manifest, v75_signer, work_dir):
         return out
 
     out["older_download"] = {
+        "source_page_index": chosen.get("source_page_index"),
+        "source_page_host": chosen.get("source_page_host"),
+        "candidate_kind": chosen.get("candidate_kind"),
         "final_download_host": chosen.get("final_download_host"),
+        "final_download_host_shape":
+            chosen.get("final_download_host_shape"),
         "final_path_shape": chosen.get("final_path_shape"),
         "size_bytes": chosen.get("size_bytes"),
         "sha256": chosen.get("sha256"),
@@ -1303,12 +1641,17 @@ NEW_RE = re.compile(r"\bnew\s+([A-Z][\w.]*)\s*[<(]")
 CONST_STRING_RE = re.compile(
     r"\bstatic\s+final\s+String\s+(\w+)\s*=\s*\"((?:\\.|[^\"\\])*)\"")
 VERSION_CONST_RE = re.compile(
-    r"\b(VERSION_NAME|VERSION|SDK_VERSION|LIBRARY_VERSION|"
-    r"BUILD_VERSION|versionName|sdkVersion|version)\s*=\s*"
+    r"\b([A-Z][A-Z0-9_]*VERSION[A-Z0-9_]*|versionName|sdkVersion|"
+    r"libraryVersion|version)\s*=\s*"
     r"\"(\d+\.\d+(?:\.\d+)?(?:[-.+][0-9A-Za-z.-]+)?)\"")
+VERSION_SHAPE_RE = re.compile(
+    r"^\d+\.\d+(?:\.\d+)?(?:[-.+][0-9A-Za-z.-]+)?$")
 UA_VERSION_RE = re.compile(
-    r"\b(okhttp|retrofit|glide|coil|exoplayer|media3|firebase|"
-    r"mintegral|admaven)[/\s-](\d+\.\d+(?:\.\d+)?)\b", re.IGNORECASE)
+    r"\b(okhttp|retrofit|glide|coil|exoplayerlib|exoplayer|media3|"
+    r"firebase|crashlytics|mintegral|mbridge|admaven|gson|moshi)"
+    r"[/\s-](\d+\.\d+(?:\.\d+)?)\b", re.IGNORECASE)
+KOTLIN_METADATA_MV_RE = re.compile(
+    r"@Metadata\(\s*mv\s*=\s*\{([^}]{1,40})\}")
 ASSET_OPEN_RE = re.compile(
     r"(?:getAssets\(\)|assetManager|assets|am)\s*\.\s*open\s*\(\s*"
     r"(?:\"([^\"]{1,160})\")?")
@@ -1472,6 +1815,7 @@ def scan_sources_own(jadx_dir, asset_basenames):
         "asset_constants_by_value": collections.Counter(),
     }
     version_hits = []   # {fqcn, package, const, version, kind}
+    kotlin_mv = collections.Counter()   # @Metadata mv tuple -> classes
     if not sources.is_dir():
         return records, dataf, version_hits, "jadx sources dir missing"
     asset_set = set(asset_basenames)
@@ -1562,16 +1906,44 @@ def scan_sources_own(jadx_dir, asset_basenames):
                         "matches_asset": False})
 
         # --- version constant candidates (leg 2) ---
+        seen_consts = set()
         for const_name, version in VERSION_CONST_RE.findall(text):
+            if (const_name, version) in seen_consts:
+                continue
+            seen_consts.add((const_name, version))
             version_hits.append({"fqcn": fqcn, "package": package,
                                  "constant": const_name,
                                  "version": version,
                                  "kind": "named-constant"})
+        # BuildConfig VERSION* fields: any static-final String field
+        # of a BuildConfig class whose value is version-shaped (the
+        # SBOM leg only credits these inside an SDK's own package, so
+        # the app's own BuildConfig cannot leak in as an SDK version).
+        if name == "BuildConfig" or name.endswith("BuildConfig"):
+            for const_name, value in CONST_STRING_RE.findall(text):
+                if "VERSION" not in const_name.upper() \
+                        or not VERSION_SHAPE_RE.match(value) \
+                        or (const_name, value) in seen_consts:
+                    continue
+                seen_consts.add((const_name, value))
+                version_hits.append({"fqcn": fqcn, "package": package,
+                                     "constant": const_name,
+                                     "version": value,
+                                     "kind": "buildconfig-version"})
         for sdk_word, version in UA_VERSION_RE.findall(text):
             version_hits.append({"fqcn": fqcn, "package": package,
                                  "constant": f"{sdk_word.lower()}/<version>",
                                  "version": version,
                                  "kind": "ua-or-string-shape"})
+        for mv in KOTLIN_METADATA_MV_RE.findall(text):
+            parts = [p.strip() for p in mv.split(",") if p.strip()]
+            if 2 <= len(parts) <= 4 and all(p.isdigit() for p in parts):
+                kotlin_mv[".".join(parts)] += 1
+    for mv_version, class_count in sorted(kotlin_mv.items()):
+        version_hits.append({
+            "fqcn": "kotlin.Metadata", "package": "kotlin",
+            "constant": f"@Metadata mv ({class_count} classes)",
+            "version": mv_version, "kind": "kotlin-metadata-version"})
     return records, dataf, version_hits, None
 
 
@@ -1625,62 +1997,442 @@ SBOM_DEPS = {
 VERSION_VALUE_RE = re.compile(
     r"^\d+\.\d+(?:\.\d+)?(?:[-.+][0-9A-Za-z.-]+)?$")
 
+# Presence beyond named classes (an SDK can be present with every class
+# obfuscated into defpackage, yet still declare manifest meta-data /
+# components, leave dex string markers, be imported by app code, or
+# register a META-INF/services provider). Meta-data patterns are
+# lowercase prefixes/substrings matched against the meta-data NAME
+# only (values are never read); e.g. com.admaven.ads.APP_ID proves
+# admaven even with zero com.admaven classes in the jadx tree.
+SBOM_META_PATTERNS = {
+    "media3_exoplayer": ["androidx.media3", "exoplayer"],
+    "mintegral": ["com.mbridge", "com.mintegral", "mintegral"],
+    "admaven": ["com.admaven", "admaven"],
+    "firebase_core": ["com.google.firebase", "firebase-common",
+                      "firebase-components"],
+    "firebase_analytics": ["com.google.firebase.analytics",
+                           "firebase_analytics", "google_analytics",
+                           "com.google.android.gms.analytics"],
+    "firebase_crashlytics": ["com.google.firebase.crashlytics",
+                             "firebase_crashlytics", "crashlytics"],
+    "firebase_messaging": ["com.google.firebase.messaging",
+                           "firebase_messaging"],
+    "firebase_remote_config": ["com.google.firebase.remoteconfig",
+                               "firebase_remote_config"],
+    "workmanager": ["androidx.work"],
+    "play_services_ads_admob": ["com.google.android.gms.ads"],
+    "play_services_base": ["com.google.android.gms.version",
+                           "com.google.android.gms.common"],
+}
+# Dex string-table markers (lowercase substrings; counts only emitted).
+SBOM_STRING_MARKERS = {
+    "media3_exoplayer": ["androidx.media3", "androidx/media3",
+                         "exoplayer"],
+    "mintegral": ["com.mbridge", "com.mintegral", "mbridge",
+                  "mintegral"],
+    "admaven": ["com.admaven", "com/admaven", "admaven"],
+    "firebase_core": ["com.google.firebase", "firebaseapp",
+                      "firebase-common", "firebase-components"],
+    "firebase_analytics": ["com.google.firebase.analytics",
+                           "firebase-analytics",
+                           "play-services-measurement"],
+    "firebase_crashlytics": ["com.google.firebase.crashlytics",
+                             "crashlytics"],
+    "firebase_messaging": ["com.google.firebase.messaging",
+                           "firebasemessagingservice",
+                           "firebase-messaging"],
+    "firebase_remote_config": ["com.google.firebase.remoteconfig",
+                               "firebaseremoteconfig", "firebase-config"],
+    "androidx_core": ["androidx.core", "androidx/core"],
+    "androidx_appcompat": ["androidx.appcompat"],
+    "androidx_fragment": ["androidx.fragment"],
+    "androidx_recyclerview": ["androidx.recyclerview"],
+    "material": ["com.google.android.material"],
+    "okhttp": ["okhttp3", "okhttp/"],
+    "retrofit": ["retrofit2"],
+    "kotlin_stdlib": ["kotlin-stdlib", "kotlin.jvm", "kotlin/"],
+    "kotlinx_coroutines": ["kotlinx.coroutines",
+                           "kotlinx-coroutines"],
+    "glide": ["com.bumptech.glide"],
+    "coil": ["coil3.", "coil."],
+    "gson": ["com.google.gson"],
+    "moshi": ["com.squareup.moshi"],
+    "room": ["androidx.room"],
+    "workmanager": ["androidx.work"],
+    "datastore": ["androidx.datastore"],
+    "play_services_ads_admob": ["com.google.android.gms.ads",
+                                "ca-app-pub"],
+    "play_services_base": ["com.google.android.gms.common",
+                           "play-services-base"],
+}
+# Specific tokens that may sit next to a version in resource/asset
+# text. Deliberately narrower than the fragments: a bare "firebase"
+# next to a version must not credit every firebase sub-dependency.
+SBOM_VERSION_TOKENS = {
+    "media3_exoplayer": ["media3", "exoplayer"],
+    "mintegral": ["mintegral", "mbridge"],
+    "admaven": ["admaven"],
+    "firebase_core": ["firebase-common", "firebase-components",
+                      "firebase-core", "firebase_core"],
+    "firebase_analytics": ["firebase-analytics", "firebase_analytics",
+                           "play-services-measurement",
+                           "google-analytics", "google_analytics"],
+    "firebase_crashlytics": ["crashlytics"],
+    "firebase_messaging": ["firebase-messaging", "firebase_messaging"],
+    "firebase_remote_config": ["firebase-config", "remoteconfig",
+                               "remote-config", "firebase_remote_config"],
+    "androidx_core": ["androidx.core", "androidx-core"],
+    "androidx_appcompat": ["androidx.appcompat", "appcompat"],
+    "androidx_fragment": ["androidx.fragment"],
+    "androidx_recyclerview": ["androidx.recyclerview", "recyclerview"],
+    "material": ["material"],
+    "okhttp": ["okhttp"],
+    "retrofit": ["retrofit"],
+    "kotlin_stdlib": ["kotlin-stdlib", "kotlin_stdlib",
+                      "kotlin-version", "kotlin_version"],
+    "kotlinx_coroutines": ["kotlinx-coroutines", "coroutines"],
+    "glide": ["glide"],
+    "coil": ["coil"],
+    "gson": ["gson"],
+    "moshi": ["moshi"],
+    "room": ["androidx.room", "room-runtime"],
+    "workmanager": ["androidx.work", "work-runtime"],
+    "datastore": ["androidx.datastore", "datastore"],
+    "play_services_ads_admob": ["play-services-ads",
+                                "google-mobile-ads"],
+    "play_services_base": ["play-services-base",
+                           "play-services-basement"],
+}
+# UA/string token -> dependency (token alone need not appear in the
+# dependency name, e.g. ExoPlayerLib/<version> is media3).
+UA_TOKEN_TO_DEP = {
+    "exoplayerlib": "media3_exoplayer", "exoplayer": "media3_exoplayer",
+    "media3": "media3_exoplayer", "firebase": "firebase_core",
+    "crashlytics": "firebase_crashlytics",
+    "mintegral": "mintegral", "mbridge": "mintegral",
+    "admaven": "admaven", "okhttp": "okhttp", "retrofit": "retrofit",
+    "glide": "glide", "coil": "coil", "gson": "gson", "moshi": "moshi",
+}
+_VERSION_IN_TEXT_RE = re.compile(
+    r"\b(\d+\.\d+(?:\.\d+)?(?:[-.+][0-9A-Za-z.-]+)?)\b")
+_RESOURCE_NAME_VERSION_RE = re.compile(
+    r"""name\s*=\s*"([^"]{1,120})"\s*>\s*"""
+    r"(\d+\.\d+(?:\.\d+)?(?:[-.+][0-9A-Za-z.-]+)?)\s*<")
 
-def sbom_leg(apk_path, records, version_hits):
+
+def _sbom_exclusions(dep):
+    """Sub-dependency package prefixes nested under dep's prefixes
+    (firebase_core must not claim crashlytics' BuildConfig/classes)."""
+    prefixes = SBOM_DEPS[dep][0]
+    excluded = []
+    for other, (other_prefixes, _frags) in SBOM_DEPS.items():
+        if other == dep:
+            continue
+        for prefix in prefixes:
+            for other_prefix in other_prefixes:
+                if other_prefix.startswith(prefix + "."):
+                    excluded.append(other_prefix)
+    return excluded
+
+
+def _under_prefix(name, prefixes, exclusions=()):
+    if not name:
+        return False
+    if any(name == e or name.startswith(e + ".") for e in exclusions):
+        return False
+    return any(name == p or name.startswith(p + ".") for p in prefixes)
+
+
+def _safe_entry_source(name):
+    """Entry/resource path safe to emit, else a shape placeholder."""
+    if len(name) <= 140 and re.fullmatch(r"[\w./-]+", name) and all(
+            len(seg) <= 48 and not re.search(r"\d{6,}", seg)
+            for seg in name.split("/")):
+        return name
+    return "{entry-shape}"
+
+
+def _text_version_hits(text):
+    """{dep: [(version, constant_or_None)]} from SDK token sitting
+    next to a version-shaped string in resource/asset text. Only the
+    version and a safe resource name leave this function, never the
+    surrounding text."""
+    hits = collections.defaultdict(list)
+    lowered = text.lower().replace("_", "-")
+    for match in _RESOURCE_NAME_VERSION_RE.finditer(text):
+        res_name, version = match.group(1), match.group(2)
+        if not re.fullmatch(r"[A-Za-z][\w.]{0,119}", res_name):
+            continue
+        name_norm = res_name.lower().replace("_", "-")
+        for dep, tokens in SBOM_VERSION_TOKENS.items():
+            if any(token.replace("_", "-") in name_norm
+                   for token in tokens):
+                hits[dep].append((version, res_name))
+    versions = [(m.start(), m.group(1)) for m in
+                list(_VERSION_IN_TEXT_RE.finditer(lowered))[:500]
+                if VERSION_VALUE_RE.match(m.group(1))]
+    if not versions:
+        return hits
+    for dep, tokens in SBOM_VERSION_TOKENS.items():
+        positions = []
+        for token in tokens:
+            needle = token.replace("_", "-")
+            start = lowered.find(needle)
+            while start >= 0 and len(positions) < 100:
+                positions.append((start, start + len(needle)))
+                start = lowered.find(needle, start + 1)
+        if not positions:
+            continue
+        for version_start, version in versions:
+            # Version within ~100 chars after the SDK token, or just
+            # before it (name="...">version shapes are handled above).
+            if any(token_start - 40 <= version_start <= token_end + 100
+                   for token_start, token_end in positions):
+                if (version, None) not in hits[dep]:
+                    hits[dep].append((version, None))
+    return hits
+
+
+def _version_file_kind(fname):
+    if fname.startswith("META-INF/"):
+        return "meta-inf-version-file"
+    if fname.startswith("assets/"):
+        return "assets-version-file"
+    if fname.startswith("jadx-resources/"):
+        return "resources-version-file"
+    return "version-file"
+
+
+def sbom_leg(apk_path, records, version_hits, manifest=None,
+             jadx_dir=None):
+    manifest = manifest or {}
     rows = {}
-    # (a) META-INF/*.version + maven pom.properties inside the APK
+    # (a) *.version files wherever they landed (META-INF, assets, root;
+    # AndroidX artifacts ship one per artifact and packaging can move
+    # them), maven pom.properties, META-INF/services providers,
+    # kotlin_module files, MANIFEST.MF, small asset/META-INF text, and
+    # the dex string table (markers + UA-shaped versions).
     version_files = {}
     pom_files = []
+    services_files = []     # {interface, providers}
+    kotlin_modules = []     # {name, versions}
+    manifest_mf = {}
+    text_hits = []          # {source, kind, hits}
+    dex_strings_lower = []
     try:
         with zipfile.ZipFile(apk_path) as zf:
             for info in zf.infolist():
                 name = info.filename
-                if name.startswith("META-INF/") \
-                        and name.endswith(".version") \
-                        and info.file_size <= 4096:
-                    try:
+                lower = name.lower()
+                try:
+                    if lower.endswith(".version") \
+                            and info.file_size <= 4096:
                         content = zf.read(name).decode(
                             "utf-8", "replace").strip()
-                    except Exception:
-                        continue
-                    version_files[name] = content[:80]
-                elif name.startswith("META-INF/maven/") \
-                        and name.endswith("pom.properties") \
-                        and info.file_size <= 8192:
-                    try:
+                        version_files[name] = \
+                            content.splitlines()[0].strip()[:80] \
+                            if content else ""
+                    elif lower.endswith("pom.properties") \
+                            and info.file_size <= 8192:
                         content = zf.read(name).decode(
                             "utf-8", "replace")
-                    except Exception:
-                        continue
-                    props = {}
-                    for line in content.splitlines():
-                        if "=" in line and not line.startswith("#"):
-                            k, v = line.split("=", 1)
-                            props[k.strip()] = v.strip()[:80]
-                    pom_files.append({"path": name, "props": props})
+                        props = {}
+                        for line in content.splitlines():
+                            if "=" in line and not line.startswith("#"):
+                                k, v = line.split("=", 1)
+                                props[k.strip()] = v.strip()[:80]
+                        pom_files.append({"path": name, "props": props})
+                    elif name.startswith("META-INF/services/") \
+                            and info.file_size <= 8192:
+                        providers = [
+                            line.strip() for line in zf.read(name).decode(
+                                "utf-8", "replace").splitlines()
+                            if line.strip()
+                            and not line.strip().startswith("#")]
+                        services_files.append({
+                            "interface": name.rsplit("/", 1)[-1],
+                            "providers": providers[:20]})
+                    elif lower.endswith(".kotlin_module") \
+                            and info.file_size <= 256 * 1024:
+                        blob = zf.read(name)
+                        printable = b"\n".join(re.findall(
+                            rb"[ -~]{4,}", blob)).decode(
+                                "utf-8", "replace")
+                        kotlin_modules.append({
+                            "name": name,
+                            "versions": sorted({
+                                m for m in _VERSION_IN_TEXT_RE.findall(
+                                    printable)
+                                if VERSION_VALUE_RE.match(m)})[:5]})
+                    elif name == "META-INF/MANIFEST.MF" \
+                            and info.file_size <= 65536:
+                        unfolded = []
+                        for line in zf.read(name).decode(
+                                "utf-8", "replace").splitlines():
+                            if line.startswith(" ") and unfolded:
+                                unfolded[-1] += line[1:]
+                            else:
+                                unfolded.append(line)
+                        for line in unfolded:
+                            if ": " in line:
+                                k, v = line.split(": ", 1)
+                                if k.lower() in (
+                                        "implementation-version",
+                                        "bundle-version",
+                                        "specification-version",
+                                        "implementation-title",
+                                        "implementation-vendor",
+                                        "bundle-name", "bundle-symbolicname"):
+                                    manifest_mf[k.lower()] = v.strip()[:120]
+                    elif DEX_RE.fullmatch(name):
+                        row = dex_census(zf.read(name))
+                        dex_strings_lower.extend(
+                            row.get("_strings_lower") or [])
+                    elif (name.startswith(("assets/", "META-INF/"))
+                          and lower.endswith(
+                              (".properties", ".json", ".txt"))
+                          and info.file_size <= 256 * 1024
+                          and len(text_hits) < 200):
+                        text = zf.read(name).decode("utf-8", "replace")
+                        if "\x00" not in text:
+                            hits = _text_version_hits(text)
+                            if hits:
+                                text_hits.append({
+                                    "source": _safe_entry_source(name),
+                                    "kind": "assets-text-version"
+                                            if name.startswith("assets/")
+                                            else "meta-inf-text-version",
+                                    "hits": hits})
+                except Exception:
+                    continue
     except zipfile.BadZipFile:
         pass
+    # (b) jadx resources: decoded strings.xml etc. (SDK name next to a
+    # version) plus any .version files the decoder copied out.
+    resource_files_scanned = 0
+    if jadx_dir is not None:
+        resources = Path(jadx_dir) / "resources"
+        if resources.is_dir():
+            # .version files and values/strings first: the file cap
+            # must not cut them off behind thousands of layout XMLs.
+            ordered = sorted(
+                resources.rglob("*"),
+                key=lambda p: (0 if p.suffix.lower() == ".version"
+                               else 1 if "values" in p.parts else 2,
+                               p.as_posix()))
+            for path in ordered:
+                if resource_files_scanned >= 2000 or not path.is_file():
+                    continue
+                rel = path.relative_to(resources).as_posix()
+                try:
+                    size = path.stat().st_size
+                    if rel.lower().endswith(".version") and size <= 4096:
+                        resource_files_scanned += 1
+                        if any(Path(f).name == path.name
+                               for f in version_files):
+                            continue    # same file already read in APK
+                        content = path.read_text(
+                            encoding="utf-8", errors="replace").strip()
+                        version_files["jadx-resources/" + rel] = \
+                            content.splitlines()[0].strip()[:80] \
+                            if content else ""
+                    elif path.suffix.lower() in (
+                            ".xml", ".json", ".txt", ".properties") \
+                            and size <= 2 * 1024 * 1024:
+                        text = path.read_text(
+                            encoding="utf-8", errors="replace")
+                        resource_files_scanned += 1
+                        hits = _text_version_hits(text)
+                        if hits:
+                            text_hits.append({
+                                "source": _safe_entry_source(
+                                    rel if rel.startswith(
+                                        ("res/", "assets/", "META-INF/"))
+                                    else "res/" + rel),
+                                "kind": "resources-string-version",
+                                "hits": hits})
+                except OSError:
+                    continue
+    # Dex string markers + UA-shaped versions, counted over the joined
+    # string table (markers contain no newline, so joins cannot create
+    # cross-string matches).
+    joined_dex = "\n".join(dex_strings_lower)
+    marker_counts = {}
+    for dep, markers in SBOM_STRING_MARKERS.items():
+        counts = {m: joined_dex.count(m) for m in markers}
+        marker_counts[dep] = {m: n for m, n in counts.items() if n}
+    dex_ua_counts = collections.Counter()
+    for token, version in UA_VERSION_RE.findall(joined_dex):
+        dep = UA_TOKEN_TO_DEP.get(token.lower())
+        if dep:
+            dex_ua_counts[(dep, token.lower(), version)] += 1
+    # Source imports of SDK packages (app code importing an SDK whose
+    # own classes were obfuscated still proves presence).
+    flat_prefixes = [(dep, prefix, _sbom_exclusions(dep))
+                     for dep, (prefixes, _f) in SBOM_DEPS.items()
+                     for prefix in prefixes]
+    import_counts = collections.defaultdict(collections.Counter)
+    for record in records:
+        matched = set()
+        for imp in record.get("imports") or []:
+            for dep, prefix, exclusions in flat_prefixes:
+                if _under_prefix(imp, [prefix], exclusions):
+                    matched.add((dep, prefix))
+        for dep, prefix in matched:
+            import_counts[dep][prefix] += 1
 
     package_counts = collections.Counter(r["package"] for r in records)
+    meta_data_names = manifest.get("meta_data_names") or []
+    component_names = []    # (tag, class name)
+    manifest_package = manifest.get("package") or ""
 
-    def classes_under(prefix):
+    def fqcn(name):
+        # Manifest names may be package-relative (".ui.MainActivity").
+        if name and name.startswith(".") and manifest_package:
+            return manifest_package + name
+        return name
+
+    for tag, names in (manifest.get("components") or {}).items():
+        component_names += [(tag, fqcn(n)) for n in names or []]
+    app_name = (manifest.get("application") or {}).get("name")
+    if app_name:
+        component_names.append(("application", fqcn(app_name)))
+
+    def classes_under(prefix, exclusions):
         return sum(c for p, c in package_counts.items()
-                   if p == prefix or p.startswith(prefix + "."))
+                   if _under_prefix(p, [prefix], exclusions))
 
     for dep, (prefixes, fragments) in SBOM_DEPS.items():
-        present_classes = {p: classes_under(p) for p in prefixes
-                           if classes_under(p)}
+        exclusions = _sbom_exclusions(dep)
+        present_classes = {p: classes_under(p, exclusions)
+                           for p in prefixes
+                           if classes_under(p, exclusions)}
         evidence = []
+        presence = []
         versions = {}   # version -> best confidence rank
         rank = {"high": 3, "medium": 2, "low": 1}
+
+        def add_version(kind, source, version, confidence, **extra):
+            evidence.append({"kind": kind, "source": source,
+                             "version": version,
+                             "confidence": confidence, **extra})
+            versions[version] = max(versions.get(version, 0),
+                                    rank[confidence])
+
+        def add_presence(kind, source, **extra):
+            presence.append({"kind": kind, "source": source,
+                             "version": None,
+                             "confidence": "presence-only", **extra})
+
         for fname, content in sorted(version_files.items()):
             base = Path(fname).name.lower()
-            if any(frag in base for frag in fragments) \
-                    and VERSION_VALUE_RE.match(content):
-                evidence.append({"kind": "meta-inf-version-file",
-                                 "source": fname, "version": content,
-                                 "confidence": "high"})
-                versions[content] = max(versions.get(content, 0), 3)
+            if any(frag in base for frag in fragments):
+                if VERSION_VALUE_RE.match(content):
+                    add_version(_version_file_kind(fname),
+                                _safe_entry_source(fname), content, "high")
+                else:
+                    add_presence(_version_file_kind(fname),
+                                 _safe_entry_source(fname))
         for pom in pom_files:
             artifact = (pom["props"].get("artifactId") or "").lower()
             group = (pom["props"].get("groupId") or "").lower()
@@ -1688,33 +2440,105 @@ def sbom_leg(apk_path, records, version_hits):
             if any(frag in artifact or frag in group
                    for frag in fragments) \
                     and VERSION_VALUE_RE.match(version):
-                evidence.append({"kind": "maven-pom-properties",
-                                 "source": pom["path"],
-                                 "group_id": group, "artifact_id": artifact,
-                                 "version": version,
-                                 "confidence": "high"})
-                versions[version] = max(versions.get(version, 0), 3)
+                add_version("maven-pom-properties",
+                            _safe_entry_source(pom["path"]), version,
+                            "high", group_id=group, artifact_id=artifact)
+        hit_confidence = {"buildconfig-version": "high",
+                          "named-constant": "medium",
+                          "kotlin-metadata-version": "low",
+                          "ua-or-string-shape": "low"}
         for hit in version_hits:
-            pkg = hit["package"]
-            under = any(pkg == p or pkg.startswith(p + ".")
-                        for p in prefixes)
+            under = _under_prefix(hit["package"], prefixes, exclusions)
             ua_match = hit["kind"] == "ua-or-string-shape" and \
-                hit["constant"].split("/")[0] in dep
+                UA_TOKEN_TO_DEP.get(
+                    hit["constant"].split("/")[0]) == dep
             if under or ua_match:
-                conf = "medium" if hit["kind"] == "named-constant" \
-                    else "low"
-                evidence.append({"kind": hit["kind"],
-                                 "source": hit["fqcn"],
-                                 "constant": hit["constant"],
-                                 "version": hit["version"],
-                                 "confidence": conf})
-                versions[hit["version"]] = max(
-                    versions.get(hit["version"], 0), rank[conf])
-        # Dedupe evidence, cap.
+                add_version(hit["kind"], hit["fqcn"], hit["version"],
+                            hit_confidence.get(hit["kind"], "low"),
+                            constant=hit["constant"])
+        # Resource/asset/META-INF text: SDK token next to a version.
+        for text_hit in text_hits:
+            for version, const_name in text_hit["hits"].get(dep, []):
+                extra = {"constant": const_name} if const_name else {}
+                add_version(text_hit["kind"], text_hit["source"],
+                            version,
+                            "medium" if const_name else "low", **extra)
+        # Dex string UA shapes (ExoPlayerLib/<version> and friends).
+        for (ua_dep, token, version), count in sorted(
+                dex_ua_counts.items()):
+            if ua_dep == dep:
+                # Library-generated UA constants (ExoPlayerLib/,
+                # okhttp/) are stronger than a generic string shape.
+                add_version("dex-string-version",
+                            f"{token}/<version>", version,
+                            "medium" if token in ("exoplayerlib",
+                                                  "okhttp") else "low",
+                            count=count)
+        # kotlin_module metadata + MANIFEST.MF implementation version.
+        for module in kotlin_modules:
+            base = Path(module["name"]).name.lower()
+            if any(frag in base for frag in fragments):
+                add_presence("kotlin-module-file",
+                             _safe_entry_source(module["name"]))
+                for version in module["versions"]:
+                    add_version("kotlin-module-version",
+                                _safe_entry_source(module["name"]),
+                                version, "low")
+        mf_title = " ".join(manifest_mf.get(k, "") for k in
+                            ("implementation-title",
+                             "implementation-vendor", "bundle-name",
+                             "bundle-symbolicname")).lower()
+        if mf_title and any(token in mf_title for token in
+                            SBOM_VERSION_TOKENS.get(dep, [])):
+            for attr in ("implementation-version", "bundle-version",
+                         "specification-version"):
+                if VERSION_VALUE_RE.match(manifest_mf.get(attr, "")):
+                    add_version("manifest-mf-version",
+                                "META-INF/MANIFEST.MF",
+                                manifest_mf[attr], "medium",
+                                constant=attr)
+                    break
+        # --- presence-only evidence -----------------------------------
+        # Manifest meta-data NAMES (values never read): an SDK that
+        # declares e.g. com.admaven.ads.APP_ID is present even when
+        # every one of its classes was obfuscated into defpackage.
+        meta_patterns = SBOM_META_PATTERNS.get(dep, [])
+        meta_hits = []
+        for meta_name in meta_data_names:
+            lowered = meta_name.lower()
+            if _under_prefix(lowered, prefixes, exclusions) or any(
+                    pattern in lowered for pattern in meta_patterns
+                    if not _under_prefix(lowered, exclusions)):
+                meta_hits.append(meta_name)
+        for meta_name in meta_hits[:3]:
+            add_presence("manifest-metadata", meta_name,
+                         count=len(meta_hits))
+        component_hits = [(tag, name) for tag, name in component_names
+                          if _under_prefix(name, prefixes, exclusions)]
+        for tag, name in component_hits[:3]:
+            add_presence("manifest-component", name, component=tag,
+                         count=len(component_hits))
+        for marker, count in sorted(
+                (marker_counts.get(dep) or {}).items()):
+            add_presence("dex-string-marker", marker, count=count)
+        for prefix, count in sorted(
+                (import_counts.get(dep) or {}).items()):
+            add_presence("source-import", prefix, count=count)
+        service_hits = []
+        for service in services_files:
+            names = [service["interface"]] + service["providers"]
+            matched = [n for n in names
+                       if _under_prefix(n, prefixes, exclusions)]
+            if matched:
+                service_hits.append((matched[0], service["interface"]))
+        for matched, interface in service_hits[:3]:
+            add_presence("meta-inf-services", matched,
+                         interface=interface, count=len(service_hits))
+        # Dedupe evidence (version evidence first, then presence), cap.
         seen = set()
         deduped = []
-        for ev in evidence:
-            key = (ev["kind"], ev["source"], ev["version"])
+        for ev in evidence + presence:
+            key = (ev["kind"], ev["source"], ev.get("version"))
             if key not in seen:
                 seen.add(key)
                 deduped.append(ev)
@@ -1732,42 +2556,67 @@ def sbom_leg(apk_path, records, version_hits):
             "dependency": dep,
             "present": present,
             "package_classes": present_classes,
+            "presence_sources": sorted(
+                {ev["kind"] for ev in deduped
+                 if ev["confidence"] == "presence-only"}
+                | ({"named-classes"} if present_classes else set())),
             "version": version,
             "version_candidates": sorted(versions),
             "confidence": confidence if present else "absent",
-            "evidence": deduped[:12],
+            "evidence": deduped[:16],
         }
     # Extra .version files not mapped to a tracked dependency: still
     # SBOM rows (AndroidX artifacts ship one file per artifact).
-    mapped = {ev["source"] for row in rows.values()
-              for ev in row["evidence"]
-              if ev["kind"] == "meta-inf-version-file"}
+    all_fragments = [frag for _p, frags in SBOM_DEPS.values()
+                     for frag in frags]
     extras = []
+    seen_extra_names = set()
     for fname, content in sorted(version_files.items()):
-        if fname not in mapped:
-            extras.append({
-                "dependency": Path(fname).name[:-len(".version")],
-                "present": True, "package_classes": {},
-                "version": content if VERSION_VALUE_RE.match(content)
-                           else None,
-                "version_candidates": [content]
-                                      if VERSION_VALUE_RE.match(content)
-                                      else [],
-                "confidence": "high" if VERSION_VALUE_RE.match(content)
-                              else "unknown",
-                "evidence": [{"kind": "meta-inf-version-file",
-                              "source": fname, "version": content,
-                              "confidence": "high"}],
-            })
+        base = Path(fname).name
+        if any(frag in base.lower() for frag in all_fragments):
+            continue
+        dep_name = base[:-len(".version")]
+        if dep_name in seen_extra_names:
+            continue
+        seen_extra_names.add(dep_name)
+        valid = bool(VERSION_VALUE_RE.match(content))
+        extras.append({
+            "dependency": dep_name,
+            "present": True, "package_classes": {},
+            "presence_sources": [_version_file_kind(fname)],
+            "version": content if valid else None,
+            "version_candidates": [content] if valid else [],
+            "confidence": "high" if valid else "unknown",
+            "evidence": [{"kind": _version_file_kind(fname),
+                          "source": _safe_entry_source(fname),
+                          "version": content if valid else None,
+                          "confidence": "high" if valid
+                                        else "presence-only"}],
+        })
     table = [rows[d] for d in SBOM_DEPS] + extras[:80]
     return {
         "table": table,
-        "meta_inf_version_files_total": len(version_files),
+        "version_files_total": len(version_files),
+        "meta_inf_version_files_total": sum(
+            1 for f in version_files if f.startswith("META-INF/")),
         "maven_pom_properties_total": len(pom_files),
-        "method": "META-INF/*.version + maven pom.properties (high); "
-                  "named VERSION* constants inside the dependency's own "
-                  "package (medium); UA/string version shapes (low). "
-                  "No version is inferred from class presence alone.",
+        "meta_inf_services_total": len(services_files),
+        "kotlin_module_files_total": len(kotlin_modules),
+        "manifest_meta_data_names_total": len(meta_data_names),
+        "manifest_components_total": len(component_names),
+        "dex_strings_scanned": len(dex_strings_lower),
+        "resource_files_scanned": resource_files_scanned,
+        "method": "*.version files in META-INF/assets/resources + "
+                  "maven pom.properties + BuildConfig VERSION fields "
+                  "in the dependency's own package (high); named "
+                  "VERSION* constants and resource strings naming the "
+                  "SDK (medium); UA/dex-string shapes, kotlin_module "
+                  "and @Metadata versions (low). Presence also counts "
+                  "manifest meta-data names, manifest component "
+                  "prefixes, dex string markers, source imports and "
+                  "META-INF/services, so an obfuscated SDK still "
+                  "registers. No version is inferred from presence "
+                  "alone; unknown stays unknown.",
         "known_versions": sum(1 for r in table if r["version"]),
         "present_unknown_version": [r["dependency"] for r in table
                                     if r["present"] and not r["version"]],
@@ -2256,14 +3105,32 @@ def render_md(doc):
         lines.append(f"- ERROR: {vd['error']}")
     else:
         lines += [
-            f"- Source page host: `{vd.get('older_page_host')}`; "
-            f".apk candidates: {vd.get('apk_candidate_count')}",
+            f"- Source pages tried: {vd.get('source_page_count')} "
+            f"({vd.get('source_pages_reachable')} reachable); "
+            f"candidates pooled: {vd.get('apk_candidate_count')} "
+            f"by kind {vd.get('apk_candidate_kind_counts')}; "
+            f"download attempts: {len(vd.get('attempts') or [])}/3",
             f"- Verdict: **{vd.get('verdict')}**",
         ]
+        for page in vd.get("source_pages") or []:
+            lines.append(
+                f"  - page {page.get('page_index')}: "
+                f"`{page.get('host')}` path "
+                f"`{page.get('path_shape')}` ok={page.get('ok')} "
+                f"status={page.get('http_status')} candidates="
+                f"{page.get('candidate_count')} "
+                f"(new {page.get('new_candidate_count')}) kinds="
+                f"{page.get('candidate_kinds')}"
+                + (f" error={page.get('error_kind')}"
+                   if not page.get("ok") else ""))
         dl = vd.get("older_download") or {}
         if dl:
             lines.append(
-                f"- Older download: host `{dl.get('final_download_host')}`"
+                f"- Older download: source page "
+                f"{dl.get('source_page_index')} "
+                f"`{dl.get('source_page_host')}` via "
+                f"{dl.get('candidate_kind')}; host "
+                f"`{dl.get('final_download_host') or dl.get('final_download_host_shape')}`"
                 f" path `{dl.get('final_path_shape')}`, "
                 f"{dl.get('size_bytes')} bytes, sha256 "
                 f"`{dl.get('sha256')}`, deleted after analysis: "
@@ -2328,7 +3195,9 @@ def render_md(doc):
                            for e in row.get("evidence", [])[:3])
             lines.append(f"| {row['dependency']} | {row['present']} | "
                          f"{row.get('version') or 'unknown'} | "
-                         f"{row.get('confidence')} | {ev} |")
+                         f"{row.get('confidence')} | {ev} "
+                         f"[presence: "
+                         f"{','.join(row.get('presence_sources') or [])}] |")
         lines += ["", f"- Method: {sbom.get('method')}"]
     lines.append("")
 
@@ -2403,7 +3272,9 @@ def main(argv=None):
     ap.add_argument("--jadx-dir", default="out/jadx",
                     help="v7.5 decompiled tree from the workflow")
     ap.add_argument("--out-dir", default="out")
-    ap.add_argument("--older-page-url", default=DEFAULT_OLDER_PAGE)
+    ap.add_argument("--older-page-url", action="append", default=None,
+                    help="older-build source page (repeatable, tried in "
+                         "order); default: the built-in source-page list")
     ap.add_argument("--tools-dir", default="tools",
                     help="jadx available under here (jadx/bin/jadx)")
     ap.add_argument("--work-dir", default=None,
@@ -2478,7 +3349,9 @@ def main(argv=None):
                                          v75_signer, work_dir),
                 sections)
     run_section("sdk_sbom",
-                lambda: sbom_leg(apk_path, records, version_hits),
+                lambda: sbom_leg(apk_path, records, version_hits,
+                                 manifest=v75_manifest,
+                                 jadx_dir=jadx_dir),
                 sections)
     run_section("clustering_v3",
                 lambda: clustering_v3_leg(jadx_dir, records), sections)
@@ -2531,9 +3404,17 @@ def main(argv=None):
                 allowed_versions.add(str(raw_ev["version"]))
     allowed_hosts = set()
     vd = sections.get("version_diff") or {}
-    for host in (vd.get("older_page_host"),
-                 (vd.get("older_download") or {}).get(
-                     "final_download_host")):
+    named_hosts = [vd.get("older_page_host"),
+                   (vd.get("older_download") or {}).get(
+                       "final_download_host")]
+    named_hosts += vd.get("older_page_hosts") or []
+    named_hosts += [page.get("host") for page in
+                    vd.get("source_pages") or []]
+    named_hosts += [page.get("final_host") for page in
+                    vd.get("source_pages") or []]
+    named_hosts += [attempt.get("final_download_host")
+                    for attempt in vd.get("attempts") or []]
+    for host in named_hosts:
         if host:
             allowed_hosts.add(host)
     json_text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"

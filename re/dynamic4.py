@@ -77,7 +77,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 EXPECTED_FRIDA_VERSION = "16.7.19"
 EXPECTED_FRIDA_TOOLS_VERSION = "12.5.0"
 FRIDA_SERVER_ASSET_PATTERN = "frida-server-<version>-android-<arch>.xz"
-REMOTE_SERVER_PATH = "/data/local/tmp/frida-server-census"
+# Basename must stay <= 15 chars: the kernel truncates comm to 15
+# chars, so `pidof <longer-name>` may never match the running server
+# (the old "frida-server-census" was 19). start/stop derive the pidof
+# argument from this same constant so path and lookup cannot drift.
+REMOTE_SERVER_NAME = "frida-census"
+REMOTE_SERVER_PATH = f"/data/local/tmp/{REMOTE_SERVER_NAME}"
 REMOTE_TRACE_PATH = "/data/local/tmp/dynamic4-census.trace"
 DEFAULT_PACKAGE = "app.cricfy.tv"
 
@@ -430,9 +435,12 @@ class Adb:
         value = out.strip() if rc == 0 else ""
         return value[:96] if re.fullmatch(r"[A-Za-z0-9_.\-,]{0,96}", value) else ""
 
-    def pidof(self, package):
-        rc, out, _err = run_cmd(
-            self.argv("shell", f"pidof {package}"), timeout=20)
+    def pidof(self, name):
+        # run_cmd returns 5 values (rc, out, err, seconds, error);
+        # Adb.run/shell are the 3-value wrappers. Unpacking 3 here
+        # raised ValueError and killed the dynamic leg (CI 50047211145).
+        rc, out, _err, _seconds, _error = run_cmd(
+            self.argv("shell", f"pidof {name}"), timeout=20)
         if rc != 0:
             return None
         match = re.search(r"\b(\d+)\b", out)
@@ -666,7 +674,7 @@ def start_frida_server(adb, steps, args, report):
     deadline = time.time() + 20
     pid = None
     while time.time() < deadline:
-        pid = adb.pidof("frida-server-census")
+        pid = adb.pidof(REMOTE_SERVER_NAME)
         if pid:
             break
         time.sleep(1)
@@ -678,7 +686,7 @@ def start_frida_server(adb, steps, args, report):
 
 
 def stop_frida_server(adb, steps, quiet=False):
-    pid = adb.pidof("frida-server-census")
+    pid = adb.pidof(REMOTE_SERVER_NAME)
     if pid:
         adb.shell("frida-server kill", f"kill {pid}", timeout=20)
     elif not quiet:
