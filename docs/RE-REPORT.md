@@ -1369,3 +1369,129 @@ identity, real-device/TV behaviour. Runtime proved: catalogue
 loads live, filter shape, offline gate, deep-link player, clean
 cold start. App alignment from round 4: Finished filter label/order
 (CricDesk 1.0.2); no other new legal feature found.
+
+## Deep RE round 5 (dynamic v2 + full UI/TV/storage + native emulation + diff/security)
+
+CI: run 50059339312 (static failure: native5 crash + residual
+allowlist; phone/TV success), fix run 50062546064 (all three jobs
+success), fix-2 run 50069577358 (static/phone/TV all success).
+Shape only throughout; redaction residual 0 on final artifacts.
+
+### §v Dynamic census obtained (Frida attach-after-launch)
+
+Round-4 spawn timeout root-caused as frida-server start-mode
+mechanics, not app anti-tamper: daemonize mode + launch/settle with
+NO server running, fresh server at attach time → control attach ok,
+both app windows (after-splash, immediate) census ok, 147 hooks.
+Home-idle census shape (both windows near-identical): MessageDigest
+16 digests (SHA1 x6, MD5 x2 getInstance), Base64 decode 2
+(150→110 B) / encode 6 (44-110→60-150 B), NO Cipher/Mac/Signature/
+KeyStore calls in window, 1 socket connect, ~11.7 KB read /
+~2.2 KB written, 1 DNS lookup, 2 URL constructions, SQLite heavy
+(16-18 transactions, 21-23 writable-db opens), prefs reads/writes
+small. Verifier class `app.cricfy.tv.utils.DataStoreBridge`
+declared methods a/b/c (Java) + d/e/f (native) hooked; no d/e/f
+calls observed in home-idle windows. OkHttp RealCall class absent
+(obfuscated/bundled shape). Catalogue config evidently arrives
+with very little Java-crypto surface in-window: digest+Base64
+dominate, consistent with native-side verification (round 3/4).
+
+### §w Full UI exploration (hierarchy text only)
+
+Proved: cold launch 2.7 s; event filters All/Live/Today/Finished/
+Tomorrow/**Upcoming** (label-matched); Refresh; Sports tab
+(29 rows) and Categories tab (21 rows, category opens 12-row
+channel list); Search field opens and accepts harmless query;
+Favourites empty state, one row present after add attempt
+(long-press menu semantics still not cleanly proved); drawer
+enumerated 19 items (Sports, News, Discovery, Network Stream,
+Playlists, Bangla, Floating Player, Musics, Enable Low Quality,
+HOTSTAR, ...); no Settings screen (drawer toggles are the
+settings shape); portrait-locked (display rotates, app bounds
+stay portrait); legal ExternalPlayback + PiP shape; offline
+gated splash; no ad gate / update prompt observed in session.
+Playlists screen itself still not reached (drawer route failed in
+that leg's state; drawer leg enumerated the item) — playlist form
+shape remains static-only evidence. Event detail not tapped
+(playback-risk boundary).
+
+### §x TV / leanback (real TV emulator image)
+
+AOSP TV API 34 x86 image: leanback launcher resolves to
+SplashActivity, launch reaches dedicated `TvActivity` (2.0 s),
+home labels Live Events/Sports/Categories/Favourites. D-pad focus
+stuck on a top-left ImageButton across all directions
+(no_focus_movement); tab tour partial (Sports reached). Static:
+leanback+touchscreen features required=false, banner == icon ref,
+one `res/TV.xml`, no TV layouts — TV support is a single activity
+over the phone UI shape, focus handling weak.
+
+### §y Storage forensics shape (rooted emulator)
+
+27-29 files, ~0.8 MB app data. SharedPreferences: Crashlytics
+(3 keys), measurement (13 keys), app `DataPreferences.xml`
+(6 keys: favourite_channels, app_config_json, is_tv,
+player_called, app_startup_json, support_ad_clicked — key names
+only, values dropped). SQLite: only Google transport/measurement
+DBs (7+2 tables, schema names only); no app catalogue DB.
+Cache is oat/art only. Offline: config persists on disk
+(app_config_json) yet UI still network-gates — persistence is
+not used as offline catalogue.
+
+### §z Native emulation (Unicorn, synthetic inputs)
+
+Static JNI table scan = 0 entries (table built dynamically).
+Emulating dynsym JNI_OnLoad with fake JavaVM/JNIEnv captures
+RegisterNatives: d `()[B`, e `()I`,
+f `([BLjava/lang/String;Ljava/lang/String;I)Z`, fnPtrs in image
+exec, class shape app-package. 15/15 synthetic entry calls
+returned: d() output length 24 B deterministic, e() large-
+magnitude int, f() false across the synthetic matrix. Capstone
+census 12 functions (vs Ghidra 22, heuristic delta recorded),
+hash-core candidate 544 B score 8. No bypass/patch/key material.
+
+### §aa Clustering 66 + SBOM exact
+
+DEX default-package name mapping fixed (jadx defpackage.X = dex
+X). Of 66 still-unassigned: 8 v5-medium assigned (total
+4,136/4,272), 20 low-candidate, 38 floor (20 tiny). Best guesses
+mostly ads_mintegral (47). SBOM exact only where pinned:
+OkHttp 3.12.13 (medium, Mintegral-bundled), bundled ExoPlayer2
+2.8.4 (medium, ads player — explicitly NOT app Media3); app
+Media3 present (11 named classes), version unpinned. AdMaven +
+Mintegral present; AdMob play-services-ads present as library,
+ad loading still dead (round 2).
+
+### §ab Older-version hunt v2 + security surface
+
+12 candidates attempted: 7 APKs identified, 5 download-failed.
+Best older: app.cricfy.tv 6.7 (47), 18,147,756 B, different
+signer (lineage-qualified, not proven; one mirror claims signing
+key changed at 7.5). Diff shape vs 7.5: older had FCM + Glide +
+Room, 2 dex, 5,407 class_defs, dataf already present; 7.5 adds
+Mintegral/IronSource/AdMaven meta-data, +6 activities, drops 6
+permissions (ad-id/query-all-packages/c2dm...). Other mirrors
+serve different packages (com.cricfy.livetv.sports etc.) —
+repacked/lookalike lineage, excluded. Security: exported 3/27,
+2 unguarded (Splash, ExternalPlayback); WebView JS on x11,
+file-access x4 (Mintegral), safe-browsing off x4, no JS bridge;
+cleartext true, no NSC; allowBackup=false +
+dataExtractionRules present; special permissions
+REQUEST_INSTALL_PACKAGES + SYSTEM_ALERT_WINDOW; dangerous only
+POST_NOTIFICATIONS. Exported-intent synthetic fuzz (emulator):
+3/3 accepted-shape, no crash. Findings by shape only.
+
+### Round-5 unknowns (updated)
+
+Still unknown: live hosts/stream sources/config values
+(encrypted + boundary), forced-vs-optional update, playlists
+form runtime shape, favourite add/remove exact gesture, TV
+D-pad focus model beyond stuck-button evidence, dataf reader
+(no file-open of dataf observed in Frida windows: is_dataf=no),
+38 floor classes, older-build lineage proof, operator identity,
+real-device behaviour. Closed this round: crypto/network API
+census, storage shape, TV launch, native length contract,
+older-build diff shape, security surface census.
+App alignment: Upcoming filter, low-quality toggle, floating
+player, network-stream quick-open already in CricDesk — no new
+legal feature found, app untouched at 1.0.2.
