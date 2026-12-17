@@ -152,8 +152,12 @@ impl Settings {
             _ => "fit".to_string(),
         };
         self.preferred_audio_lang = self.preferred_audio_lang.trim().chars().take(32).collect();
-        self.preferred_subtitle_lang =
-            self.preferred_subtitle_lang.trim().chars().take(32).collect();
+        self.preferred_subtitle_lang = self
+            .preferred_subtitle_lang
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
         self
     }
 }
