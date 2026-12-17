@@ -55,6 +55,14 @@ TOKENISH_RE = re.compile(
 )
 LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{40,}\b")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b")
+KEY_ASSIGN_RE = re.compile(
+    r"(?i)\b(api[_-]?key|app[_-]?key|access[_-]?key|private[_-]?key|"
+    r"client[_-]?secret|secret[_-]?key|key|iv|secret|token|password|salt|seed)"
+    r"(\s*[:=]\s*)\"[^\"]*\""
+)
+LONG_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
+QUOTED_OPAQUE_RE = re.compile(r'"([A-Za-z0-9+/=_-]{32,})"')
+BYTE_ARRAY_RE = re.compile(r"\{(\s*-?\d+\s*,){15,}\s*-?\d+\s*\}")
 
 
 def segment_pattern(seg):
@@ -89,15 +97,41 @@ def redact_text(text):
         text = str(text)
     text = URL_RE.sub(lambda m: redact_url(m.group(0)), text)
     text = JWT_RE.sub("{redacted-jwt}", text)
+    text = KEY_ASSIGN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}\"{{redacted}}\"", text)
     text = TOKENISH_RE.sub(lambda m: f"{m.group(1)}={{redacted}}", text)
     # Long hex blobs are usually keys/hashes of secrets; SHA-256 digests of
-    # artifacts (64 hex) are evidence we WANT, so only redact 40-63 and 65+
-    # lengths... simpler: redact >64, keep exactly-64 (digest-shaped).
+    # artifacts (64 hex) are evidence we WANT, so keep exactly-64.
     def _hex(m):
         return m.group(0) if len(m.group(0)) == 64 else "{redacted-hex}"
 
     text = LONG_HEX_RE.sub(_hex, text)
-    return text
+
+    def _b64(m):
+        s = m.group(0)
+        opaque = (any(c.isdigit() for c in s) and any(c.isupper() for c in s)
+                  and any(c.islower() for c in s)
+                  and (any(c in "+/=" for c in s) or len(s) >= 56))
+        return "{redacted-base64}" if opaque else s
+
+    text = LONG_B64_RE.sub(_b64, text)
+
+    def _quoted(m):
+        inner = m.group(1)
+        if len(inner) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", inner):
+            return m.group(0)
+        mixed = (any(c.isdigit() for c in inner) and any(c.isupper() for c in inner)
+                 and any(c.islower() for c in inner))
+        return '"{redacted-opaque}"' if mixed else m.group(0)
+
+    text = QUOTED_OPAQUE_RE.sub(_quoted, text)
+
+    def _bytes(m):
+        vals = [int(v) for v in re.findall(r"-?\d+", m.group(0))]
+        if vals and all(-128 <= v <= 255 for v in vals):
+            return "{redacted-byte-array}"
+        return m.group(0)
+
+    return BYTE_ARRAY_RE.sub(_bytes, text)
 
 
 def redact_obj(obj):
@@ -338,28 +372,220 @@ class McpServer:
                 pass
 
 
-def fill_arguments(tool, apk, package_query):
-    """Fill a tools/call arguments object from the advertised inputSchema.
-    Path-like properties get the APK path, query-like get the package
-    prefix, detail gets 'summary' when the schema allows it. Required
-    properties we cannot fill are reported, not guessed."""
-    schema = tool.get("inputSchema") or {}
+# --------------------------------------------------------------------------
+# Schema-driven argument filling (round 2).
+#
+# Round 1 failures: open_binary's snapshot path was filled with the APK
+# path (rejected as non-JSON evidence) and inspect_artifact's
+# artifact_limits (an object) was filled with the APK path string,
+# because filling matched property *names* and ignored schema *types*.
+# Rules now, in order:
+#   1. Schema type wins: object/array/boolean/integer properties are
+#      filled with values of that type, never with a path string.
+#   2. Output/evidence/snapshot paths get a fresh path under the
+#      evidence dir, never the APK path.
+#   3. Only required properties plus confidently-classified optional
+#      ones are sent; the rest rely on server defaults.
+#   4. On an error result, retry with variants (required-only, then
+#      pre-created snapshot JSON / empty limits object). Every schema
+#      and attempt is logged to the evidence dir.
+# --------------------------------------------------------------------------
+
+PATH_KEYS = ("path", "apk", "file", "target", "artifact", "input", "binary")
+QUERY_KEYS = ("query", "search", "pattern", "package", "prefix", "filter")
+OUTPUT_KEYS = ("snapshot", "output", "report", "result", "evidence", "dest")
+ID_KEYS = ("binary_id", "session_id", "artifact_id", "handle", "id")
+
+
+def _resolve_spec(spec):
+    """Flatten anyOf/oneOf/allOf into a single usable spec dict."""
+    if not isinstance(spec, dict):
+        return {}
+    merged = dict(spec)
+    for combinator in ("anyOf", "oneOf"):
+        options = spec.get(combinator)
+        if isinstance(options, list) and options:
+            # Prefer the first option that declares a type or properties.
+            pick = next((o for o in options if isinstance(o, dict)
+                         and (o.get("type") or o.get("properties"))), options[0])
+            if isinstance(pick, dict):
+                for k, v in pick.items():
+                    merged.setdefault(k, v)
+    for sub in spec.get("allOf") or []:
+        if isinstance(sub, dict):
+            props = dict(merged.get("properties") or {})
+            props.update(sub.get("properties") or {})
+            if props:
+                merged["properties"] = props
+            req = list(merged.get("required") or [])
+            req += [r for r in (sub.get("required") or []) if r not in req]
+            if req:
+                merged["required"] = req
+            for k, v in sub.items():
+                merged.setdefault(k, v)
+    return merged
+
+
+def _spec_type(spec):
+    t = spec.get("type")
+    if isinstance(t, list):
+        t = next((x for x in t if x != "null"), t[0] if t else None)
+    if t:
+        return t
+    if spec.get("properties"):
+        return "object"
+    if spec.get("items"):
+        return "array"
+    if spec.get("enum"):
+        return "string"
+    return None
+
+
+def _enum_pick(name, enum):
+    preferences = {
+        "detail": ("summary", "complete", "full", "detailed"),
+        "provider": ("jadx", "android", "auto"),
+        "format": ("json", "summary"),
+        "mode": ("summary", "auto", "full"),
+        "language": ("java", "kotlin"),
+    }
+    for pref in preferences.get(name.lower(), ("summary", "json", "auto")):
+        if pref in enum:
+            return pref
+    return enum[0] if enum else None
+
+
+def _fill_value(name, spec, ctx, variant, depth=0):
+    """Returns (value, confident). value None + confident False means
+    'cannot fill; do not send' (unless required, then it is reported)."""
+    spec = _resolve_spec(spec)
+    lk = name.lower()
+    desc = str(spec.get("description") or "").lower()
+    if "const" in spec:
+        return spec["const"], True
+    if spec.get("enum"):
+        return _enum_pick(name, spec["enum"]), True
+    if "default" in spec and not any(k in lk for k in OUTPUT_KEYS):
+        return spec["default"], True
+    stype = _spec_type(spec)
+
+    if stype == "object":
+        props = spec.get("properties") or {}
+        if variant >= 2 and "limit" in lk:
+            return {}, True  # server defaults for every limit
+        obj = {}
+        required = spec.get("required") or []
+        for sub_name, sub_spec in props.items():
+            value, confident = _fill_value(
+                sub_name, sub_spec, ctx, variant, depth + 1)
+            if confident and (sub_name in required or variant == 0):
+                obj[sub_name] = value
+        return obj, True
+    if stype == "array":
+        items = _resolve_spec(spec.get("items") or {})
+        if (_spec_type(items) in (None, "string")
+                and any(k in lk for k in ("target", "path", "file", "artifact"))):
+            return [str(ctx["apk"])], True
+        return [], True
+    if stype == "boolean":
+        return (lk in ("recursive", "include_resources", "includeresources")), True
+    if stype in ("integer", "number"):
+        if "timeout" in lk:
+            value = 600000 if ("ms" in lk or "millis" in desc) else 600
+        elif "bytes" in lk or lk.endswith("_size"):
+            value = 64000000  # comfortably above the 20 MB APK
+        elif any(k in lk for k in ("limit", "max", "count", "page")):
+            value = 10000
+        elif "depth" in lk:
+            value = 4
+        else:
+            value = 0
+        if isinstance(spec.get("minimum"), (int, float)):
+            value = max(value, spec["minimum"])
+        if isinstance(spec.get("maximum"), (int, float)):
+            value = min(value, spec["maximum"])
+        return value, True
+    if stype == "null":
+        return None, True
+
+    # String (or untyped): classify by name + description.
+    if any(k in lk for k in OUTPUT_KEYS) and (
+            "path" in lk or "file" in lk or "snapshot" in lk or "dir" in lk):
+        return str(ctx["snapshot_path"]), True
+    if lk in ID_KEYS or lk.endswith("_id"):
+        carried = ctx.get("carried_ids", {}).get(lk) or ctx.get("carried_ids", {}).get("id")
+        if carried is not None:
+            return carried, True
+        return None, False
+    if any(k in lk for k in QUERY_KEYS) or lk == "name":
+        return ctx["package_query"], True
+    if lk == "detail":
+        return "summary", True
+    if lk == "provider":
+        return "jadx", True
+    if lk == "language":
+        return "java", True
+    if any(k in lk for k in PATH_KEYS) or "path to" in desc or "apk" in desc:
+        return str(ctx["apk"]), True
+    return None, False
+
+
+def fill_arguments(tool, apk, package_query, ctx=None, variant=0):
+    """Fill tools/call arguments from the advertised inputSchema.
+    variant 0: required + confident optional; 1: required only;
+    2: like 0 but limits objects are {} (server defaults) and the
+    snapshot path is pre-created as an empty JSON document by caller.
+    Returns (args, unfilled_required)."""
+    ctx = dict(ctx or {})
+    ctx.setdefault("apk", apk)
+    ctx.setdefault("package_query", package_query)
+    ctx.setdefault("snapshot_path", Path("open-binary-snapshot.json"))
+    schema = _resolve_spec(tool.get("inputSchema") or {})
     props = schema.get("properties") or {}
     required = schema.get("required") or []
     args = {}
-    path_keys = ("path", "apk", "file", "target", "artifact", "input", "binary")
-    query_keys = ("query", "search", "pattern", "package", "prefix", "name", "filter")
     for key, spec in props.items():
-        lk = key.lower()
-        enum = (spec or {}).get("enum") if isinstance(spec, dict) else None
-        if lk == "detail" and enum and "summary" in enum:
-            args[key] = "summary"
-        elif any(k in lk for k in path_keys):
-            args[key] = str(apk)
-        elif any(k in lk for k in query_keys):
-            args[key] = package_query
+        value, confident = _fill_value(key, spec, ctx, variant)
+        if confident and (key in required or variant != 1):
+            args[key] = value
     unfilled = [k for k in required if k not in args]
     return args, unfilled
+
+
+def _error_excerpt(resp):
+    result = resp.get("result") or {}
+    texts = []
+    for item in result.get("content") or []:
+        if isinstance(item, dict) and item.get("text"):
+            texts.append(str(item["text"]))
+    if "error" in resp:
+        texts.append(json.dumps(resp["error"])[:1000])
+    return redact_text(" ".join(texts))[:1000]
+
+
+def _harvest_ids(resp, ctx):
+    """Carry binary/session ids from open_binary into later calls."""
+    found = {}
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k.lower() in ID_KEYS and isinstance(v, (str, int)):
+                    found.setdefault(k.lower(), v)
+                walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+        elif isinstance(obj, str) and obj.strip().startswith("{"):
+            try:
+                walk(json.loads(obj))
+            except ValueError:
+                pass
+
+    walk(resp)
+    if found:
+        ctx.setdefault("carried_ids", {}).update(found)
+    return found
 
 
 # Tools to call, in order, when advertised. open_binary/inspect_artifact
@@ -374,7 +600,8 @@ MCP_CALL_PLAN = [
 
 
 def mcp_attempts(rea, apk, out_dir, env, help_texts, init_timeout, call_timeout,
-                 package_query):
+                 package_query, deadline_seconds=1500):
+    deadline = time.time() + deadline_seconds
     top_help = (help_texts.get("help", "") + help_texts.get("help-short", "")).lower()
     candidates = [[rea, "mcp"], [rea, "serve"], [rea, "mcp", "serve"], [rea]]
     # If help clearly names one entrypoint, try it first.
@@ -417,49 +644,97 @@ def mcp_attempts(rea, apk, out_dir, env, help_texts, init_timeout, call_timeout,
             attempt["tool_names"] = sorted(n for n in tool_by_name if n)
 
             calls = {}
+            ctx = {
+                "apk": apk,
+                "package_query": package_query,
+                "snapshot_path": (out_dir / "open-binary-snapshot.json").resolve(),
+                "carried_ids": {},
+            }
             for name in MCP_CALL_PLAN:
                 if name not in tool_by_name:
                     calls[name] = {"attempted": False, "reason": "not advertised"}
                     continue
-                args, unfilled = fill_arguments(
-                    tool_by_name[name], apk, package_query
-                )
-                if unfilled:
-                    calls[name] = {
-                        "attempted": False,
-                        "reason": f"required arguments not fillable: {unfilled}",
-                        "filled_arguments": args,
-                    }
-                    continue
-                started = time.time()
-                try:
-                    resp, _ = server.request(
-                        "tools/call",
-                        {"name": name, "arguments": args},
-                        timeout=call_timeout,
-                    )
+                tool = tool_by_name[name]
+                # Log the exact advertised schema we filled from.
+                write_json(out_dir / f"mcp-schema-{name}.json", {
+                    "tool": name,
+                    "description": tool.get("description"),
+                    "inputSchema": tool.get("inputSchema"),
+                })
+                call_rec = {"attempted": False, "ok": False,
+                            "schema_file": f"mcp-schema-{name}.json",
+                            "attempts": []}
+                calls[name] = call_rec
+                for variant in (0, 1, 2):
+                    remaining = deadline - time.time()
+                    if remaining < 30:
+                        call_rec["reason"] = "rea deadline reached"
+                        break
+                    args, unfilled = fill_arguments(
+                        tool, apk, package_query, ctx=ctx, variant=variant)
+                    if unfilled:
+                        call_rec["reason"] = (
+                            f"required arguments not fillable: {unfilled}")
+                        call_rec["attempts"].append({
+                            "variant": variant, "attempted": False,
+                            "reason": call_rec["reason"],
+                            "filled_arguments": args,
+                        })
+                        continue
+                    if variant == 2:
+                        # Snapshot-as-input shape: pre-create empty JSON
+                        # evidence so a reader finds valid JSON, not APK.
+                        try:
+                            ctx["snapshot_path"].write_text("{}\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                    started = time.time()
+                    timeout = max(30, min(call_timeout if variant == 0 else 180,
+                                          int(remaining)))
+                    try:
+                        resp, _ = server.request(
+                            "tools/call",
+                            {"name": name, "arguments": args},
+                            timeout=timeout,
+                        )
+                    except Exception as exc:
+                        call_rec["attempted"] = True
+                        call_rec["attempts"].append({
+                            "variant": variant, "attempted": True, "ok": False,
+                            "arguments": args,
+                            "seconds": round(time.time() - started, 2),
+                            "error": repr(exc)[:1000],
+                        })
+                        call_rec["error"] = repr(exc)[:1000]
+                        # Timeout/death: retrying this tool will not help.
+                        if isinstance(exc, ConnectionError):
+                            call_rec["server_dead"] = True
+                        break
                     write_json(out_dir / f"mcp-call-{name}.json", resp)
                     is_error = bool((resp.get("result") or {}).get("isError")) or (
-                        "error" in resp
-                    )
-                    calls[name] = {
-                        "attempted": True,
-                        "ok": not is_error,
-                        "arguments": args,
+                        "error" in resp)
+                    attempt_rec = {
+                        "variant": variant, "attempted": True,
+                        "ok": not is_error, "arguments": args,
                         "seconds": round(time.time() - started, 2),
                         "output_file": f"mcp-call-{name}.json",
                     }
-                except Exception as exc:
-                    calls[name] = {
-                        "attempted": True,
-                        "ok": False,
-                        "arguments": args,
-                        "seconds": round(time.time() - started, 2),
-                        "error": repr(exc)[:1000],
-                    }
-                    # A dead/timed-out server will not answer later calls.
-                    if isinstance(exc, ConnectionError):
+                    if is_error:
+                        attempt_rec["error_excerpt"] = _error_excerpt(resp)
+                    call_rec["attempts"].append(attempt_rec)
+                    call_rec["attempted"] = True
+                    call_rec["arguments"] = args
+                    call_rec["output_file"] = f"mcp-call-{name}.json"
+                    if not is_error:
+                        call_rec["ok"] = True
+                        call_rec.pop("error", None)
+                        harvested = _harvest_ids(resp, ctx)
+                        if harvested:
+                            call_rec["harvested_ids"] = sorted(harvested)
                         break
+                    call_rec["error"] = attempt_rec.get("error_excerpt", "isError")
+                if call_rec.get("server_dead"):
+                    break
             attempt["calls"] = calls
             return attempts, argv
         except Exception as exc:
@@ -482,8 +757,10 @@ def main(argv=None):
     ap.add_argument("--rea", default="rea", help="rea executable (default: from PATH)")
     ap.add_argument("--package-query", default="app.cricfy")
     ap.add_argument("--init-timeout", type=int, default=30)
-    ap.add_argument("--call-timeout", type=int, default=420)
+    ap.add_argument("--call-timeout", type=int, default=300)
     ap.add_argument("--cli-tool-timeout", type=int, default=300)
+    ap.add_argument("--deadline-seconds", type=int, default=1500,
+                    help="overall MCP budget; retries shrink to fit")
     args = ap.parse_args(argv)
 
     apk = Path(args.apk).resolve()
@@ -522,6 +799,7 @@ def main(argv=None):
             attempts, worked = mcp_attempts(
                 args.rea, apk, out_dir, env, help_texts,
                 args.init_timeout, args.call_timeout, args.package_query,
+                deadline_seconds=args.deadline_seconds,
             )
             status["mcp_attempts"] = attempts
             status["mcp_worked"] = worked

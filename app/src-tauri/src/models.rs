@@ -68,6 +68,26 @@ pub struct Favourites {
     pub match_ids: Vec<String>,
 }
 
+impl Favourites {
+    /// Drop blank/duplicate ids (keeping first-seen order) and cap the
+    /// lists, so a hand-edited or corrupted favourites file cannot grow
+    /// without bound or confuse the UI with repeated entries.
+    pub fn sanitized(mut self) -> Self {
+        self.channel_ids = dedupe_ids(self.channel_ids);
+        self.match_ids = dedupe_ids(self.match_ids);
+        self
+    }
+}
+
+fn dedupe_ids(ids: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .take(1_000)
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -100,7 +120,8 @@ impl Settings {
     /// Clamp values coming from disk or the frontend into sane ranges.
     pub fn sanitized(mut self) -> Self {
         self.refresh_seconds = self.refresh_seconds.clamp(10, 300);
-        if self.default_category.trim().is_empty() {
+        self.default_category = self.default_category.trim().chars().take(64).collect();
+        if self.default_category.is_empty() {
             self.default_category = "All".to_string();
         }
         if !matches!(self.max_height, 0 | 360 | 480 | 720 | 1080) {
@@ -197,5 +218,63 @@ mod tests {
         }
         .sanitized();
         assert_eq!(settings.refresh_seconds, 300);
+    }
+
+    #[test]
+    fn settings_sanitized_trims_and_caps_category() {
+        let settings = Settings {
+            default_category: format!("  {}  ", "x".repeat(200)),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.default_category.chars().count(), 64);
+    }
+
+    #[test]
+    fn settings_ignore_unknown_fields() {
+        // Forward compatibility: fields written by a newer version must
+        // not stop an older build from loading the file.
+        let json = r#"{"autoplay":true,"futureField":{"nested":1}}"#;
+        let settings: Settings = serde_json::from_str(json).expect("unknown fields ignored");
+        assert!(settings.autoplay);
+        assert_eq!(settings.refresh_seconds, 30);
+    }
+
+    #[test]
+    fn favourites_sanitized_dedupes_and_drops_blanks() {
+        let favourites = Favourites {
+            channel_ids: vec![
+                "demo-1".to_string(),
+                " demo-1 ".to_string(),
+                "".to_string(),
+                "demo-2".to_string(),
+            ],
+            match_ids: vec!["m1".to_string(), "m1".to_string()],
+        }
+        .sanitized();
+        assert_eq!(favourites.channel_ids, ["demo-1", "demo-2"]);
+        assert_eq!(favourites.match_ids, ["m1"]);
+    }
+
+    #[test]
+    fn channel_serializes_as_camel_case_with_lowercase_source() {
+        let channel = Channel {
+            id: "user-1".to_string(),
+            name: "Mine".to_string(),
+            category: "My Streams".to_string(),
+            stream_url: "https://example.com/a.m3u8".to_string(),
+            source: ChannelSource::User,
+            description: "Stream added by you.".to_string(),
+            logo_url: None,
+        };
+        let json = serde_json::to_value(&channel).expect("channel serializes");
+        assert_eq!(json["streamUrl"], "https://example.com/a.m3u8");
+        assert_eq!(json["source"], "user");
+        assert!(json["logoUrl"].is_null());
+
+        let round_tripped: Channel =
+            serde_json::from_value(json).expect("channel deserializes back");
+        assert_eq!(round_tripped.id, "user-1");
+        assert_eq!(round_tripped.source, ChannelSource::User);
     }
 }

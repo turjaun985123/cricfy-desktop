@@ -1,8 +1,9 @@
 [package]
 name = "cricdesk"
-version = "0.1.0"
+version = "1.0.0"
 description = "CricDesk - desktop sports scores and HLS player (sample data + user playlists)"
 edition = "2021"
+rust-version = "1.77"
 
 # The lib target is what Tauri's mobile/desktop entry points link against;
 # the binary in src/main.rs is a thin wrapper around `cricdesk_lib::run()`.
@@ -19,3 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "gzip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+# Smaller release binaries/installers; no behaviour change.
+[profile.release]
+strip = true

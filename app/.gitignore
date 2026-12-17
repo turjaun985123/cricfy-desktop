@@ -1,8 +1,11 @@
 node_modules/
 dist/
+.vite/
+*.tsbuildinfo
 src-tauri/target/
 src-tauri/gen/
 # Icons are generated from icon.svg (npm run tauri -- icon icon.svg), incl. in CI.
 src-tauri/icons/
 *.log
 .DS_Store
+Thumbs.db

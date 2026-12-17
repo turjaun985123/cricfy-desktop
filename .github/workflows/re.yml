@@ -1,10 +1,15 @@
-name: RE (Cricfy TV APK census)
+name: RE (Cricfy TV APK census + deep round 2)
 
 # Reverse-engineering slice: REA (rea-agents) Android evidence + direct
-# JADX decompile + redacted census, all on GitHub Actions. No APK is
-# committed; it is downloaded in-job and gated by size + SHA-256.
-# No stream URLs / keys / tokens may reach the artifact: every script
-# under re/ redacts to scheme://host/<first-segment-pattern>.
+# JADX decompile + redacted census + deep census (defpackage mapping,
+# opaque assets, config envelope, native libs, player/ads/protocol
+# shapes), all on GitHub Actions. No APK is committed; it is downloaded
+# in-job and gated by size + SHA-256 (the only fatal gate; every deep
+# step records failure instead of failing the job).
+# No stream URLs / keys / tokens / decrypted config may reach the
+# artifact: every script under re/ redacts to
+# scheme://host/<first-segment-pattern> and strips long hex/base64
+# secrets. Structure/shape only.
 
 on:
   workflow_dispatch:
@@ -37,7 +42,7 @@ env:
   REA_VERSION: "7.2.0"
   # REA jadx provider knobs (see re/README.md). JAVA_HOME is set by
   # setup-java; REA_JADX_MCP_JAR is exported by re/bootstrap_jadx.py.
-  REA_JADX_HEAP_MIB: "2048"
+  REA_JADX_HEAP_MIB: "4096"
   REA_JADX_OPERATION_TIMEOUT_MS: "600000"
 
 jobs:
@@ -63,7 +68,7 @@ jobs:
           java-version: "21"
 
       - name: Prepare directories
-        run: mkdir -p out/rea work tools
+        run: mkdir -p out/rea out/deep work tools
 
       - name: Install REA (rea-agents@${{ env.REA_VERSION }})
         run: |
@@ -141,16 +146,22 @@ jobs:
           echo "APK identity verified: v7.5(54), package app.cricfy.tv (expected)"
 
       # Resilient REA evidence: CLI help probes + advertised-only CLI tool
-      # tries + MCP stdio discovery/calls. Always exits 0; outcome is in
-      # out/rea/rea-status.json. All evidence is redacted before writing.
+      # tries + MCP stdio discovery/calls. Round 2: schema-type-driven
+      # argument filling (open_binary snapshot path, inspect_artifact
+      # artifact_limits object) with logged schemas + bounded retries.
+      # Always exits 0; outcome is in out/rea/rea-status.json. All
+      # evidence is redacted before writing.
       - name: REA evidence (CLI probes + MCP Android tools)
         id: rea
         continue-on-error: true
+        timeout-minutes: 32
         run: |
           python3 re/rea_mcp.py \
             --apk "${APK_PATH}" \
             --out-dir out/rea \
-            --package-query app.cricfy
+            --package-query app.cricfy \
+            --call-timeout 300 \
+            --deadline-seconds 1500
           echo "--- rea-status.json ---"
           cat out/rea/rea-status.json
 
@@ -185,21 +196,29 @@ jobs:
           chmod +x tools/jadx/bin/jadx || true
           tools/jadx/bin/jadx --version || true
 
-      - name: JADX decompile (whole APK, --show-bad-code, resources)
+      # Round 2: --no-debug-info, 4 threads, 6g heap via JAVA_OPTS,
+      # bounded fallbacks (minimal flags if zero output, simple
+      # decompilation mode if the tree is tiny). Exit 3 with a
+      # populated tree is accepted as bounded partial; re/deep.py
+      # produces the exact failure census. Tree stays on the runner.
+      - name: JADX decompile (whole APK, round-2 flags/heap, resources)
         id: jadx
         continue-on-error: true
+        timeout-minutes: 35
         run: |
-          set +e
-          tools/jadx/bin/jadx \
-            --show-bad-code \
-            --output-dir out/jadx \
-            "${APK_PATH}" > out/rea/jadx.log 2>&1
-          code=$?
-          echo "jadx exit code: ${code}" | tee out/rea/jadx.exit.txt
+          python3 re/jadx_run.py \
+            --jadx tools/jadx/bin/jadx \
+            --apk "${APK_PATH}" \
+            --out-dir out/jadx \
+            --rea-dir out/rea \
+            --deep-dir out/deep \
+            --threads 4 \
+            --heap 6g \
+            --attempt-timeout 1200 \
+            --total-deadline 1800
           tail -n 50 out/rea/jadx.log || true
           echo "sources: $(find out/jadx/sources -name '*.java' 2>/dev/null | wc -l) java files"
           ls -la out/jadx/resources/AndroidManifest.xml || echo "decoded manifest MISSING"
-          exit 0
 
       # Census must produce out/census.json + out/census.md or the job
       # fails (this step, plus the explicit gate below).
@@ -215,6 +234,26 @@ jobs:
           test -s out/census.md
           head -n 120 out/census.md
 
+      # Deep census (round 2): JADX failure census, defpackage
+      # subsystem mapping, opaque-asset shapes, config-envelope
+      # structure, native inventory, player/protocol/ads surfaces.
+      # Each section records failure instead of failing; only the APK
+      # hash gate above is fatal. Derived/redacted evidence only --
+      # never the wholesale decompiled tree.
+      - name: Deep census (defpackage mapping, assets, envelope, native, player)
+        id: deep
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          python3 re/deep.py \
+            --apk "${APK_PATH}" \
+            --jadx-dir out/jadx \
+            --out-dir out/deep \
+            --jadx-run-json out/deep/jadx-run.json \
+            --jadx-log out/rea/jadx.log
+          ls -la out/deep || true
+          head -n 160 out/deep/deep-census.md || true
+
       - name: Step summary (REA verdict + census headline)
         if: always()
         env:
@@ -222,6 +261,7 @@ jobs:
           REA_OUTCOME: ${{ steps.rea.outcome }}
           JADX_OUTCOME: ${{ steps.jadx.outcome }}
           CENSUS_OUTCOME: ${{ steps.census.outcome }}
+          DEEP_OUTCOME: ${{ steps.deep.outcome }}
         run: |
           {
             echo "## Cricfy TV APK RE"
@@ -232,6 +272,7 @@ jobs:
             echo "| REA evidence step | ${REA_OUTCOME} |"
             echo "| JADX decompile step | ${JADX_OUTCOME} |"
             echo "| census step | ${CENSUS_OUTCOME} |"
+            echo "| deep census step | ${DEEP_OUTCOME} |"
             echo ""
             if [ -f out/rea/rea-status.json ]; then
               echo "### REA"
@@ -267,11 +308,25 @@ jobs:
               echo ""
               echo "- census.json MISSING"
             fi
+            echo ""
+            if [ -f out/deep/deep-census.json ]; then
+              echo "### Deep census (round 2)"
+              echo ""
+              echo "- section errors: \`$(jq -c '.section_errors' out/deep/deep-census.json)\`"
+              echo "- jadx chosen exit: \`$(jq -r '.sections.jadx_failure.jadx_run.chosen_exit_code // "n/a"' out/deep/deep-census.json)\`, failed classes: \`$(jq -r '.sections.jadx_failure.failed_classes_total // "n/a"' out/deep/deep-census.json)\`"
+              echo "- defpackage by subsystem: \`$(jq -c '.sections.defpackage.by_subsystem // {}' out/deep/deep-census.json)\`"
+              echo "- AdMob verdict: \`$(jq -r '.sections.protocol_ads_surfaces.ads.admob.verdict // "n/a"' out/deep/deep-census.json)\`"
+              jq -r '.sections.assets.analyzed[]? | "- asset \(.name): entropy \(.entropy_bits_per_byte // "n/a") -> \(.shape_verdict // .error // "n/a")"' out/deep/deep-census.json || true
+            else
+              echo "### Deep census (round 2)"
+              echo ""
+              echo "- deep-census.json MISSING (deep leg failed; see step log)"
+            fi
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      # Lean artifact ONLY: census + REA evidence + redacted manifest +
-      # redacted app.cricfy subset. Never the wholesale decompiled tree,
-      # never the APK.
+      # Lean artifact ONLY: census + deep census/mapping + REA evidence +
+      # redacted manifest + redacted app.cricfy subset. Never the
+      # wholesale decompiled tree, never the APK.
       - name: Upload RE artifact (lean, redacted)
         if: always()
         uses: actions/upload-artifact@v4
@@ -283,6 +338,7 @@ jobs:
             out/census.json
             out/census.md
             out/manifest-redacted.xml
+            out/deep/**
             out/rea/**
             out/app-src-redacted/**
 

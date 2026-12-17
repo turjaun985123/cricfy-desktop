@@ -41,7 +41,11 @@ pub fn parse_m3u(content: &str, source_url: &str) -> Vec<Channel> {
             // #EXTM3U header and any other directives are ignored.
             continue;
         } else {
-            let Some(stream_url) = resolve_url(line, source_url) else {
+            // Some playlists append player headers after a pipe
+            // (`url|User-Agent=...`). This player cannot send custom
+            // headers, so keep just the URL part.
+            let entry = line.split('|').next().unwrap_or(line).trim();
+            let Some(stream_url) = resolve_url(entry, source_url) else {
                 pending = Pending::default();
                 continue;
             };
@@ -66,6 +70,11 @@ pub fn parse_m3u(content: &str, source_url: &str) -> Vec<Channel> {
                     description: "Imported from your playlist".to_string(),
                     logo_url: pending.logo_url.take(),
                 });
+                // Bound the work a hostile/huge playlist can cause; real
+                // channel lists are far below this.
+                if channels.len() >= 10_000 {
+                    break;
+                }
             }
             pending = Pending::default();
         }
@@ -105,16 +114,30 @@ fn split_extinf(rest: &str) -> (&str, &str) {
 }
 
 fn attr_value(attrs: &str, key: &str) -> Option<String> {
-    let pattern = format!("{key}=\"");
-    let start = attrs.find(&pattern)? + pattern.len();
-    let tail = &attrs[start..];
-    let end = tail.find('"')?;
-    let value = tail[..end].trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
+    // Double-quoted values are the norm; single-quoted ones appear in
+    // some hand-written playlists, so accept both.
+    for quote in ['"', '\''] {
+        let pattern = format!("{key}={quote}");
+        let mut search_from = 0;
+        while let Some(found) = attrs[search_from..].find(&pattern) {
+            let start = search_from + found;
+            // Require a boundary before the key so a longer attribute
+            // name ending in the key (e.g. `xtvg-name=`) cannot match.
+            let boundary = start == 0
+                || attrs[..start].ends_with(|ch: char| ch.is_whitespace() || ch == ',');
+            if boundary {
+                let tail = &attrs[start + pattern.len()..];
+                if let Some(end) = tail.find(quote) {
+                    let value = tail[..end].trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+            search_from = start + pattern.len();
+        }
     }
+    None
 }
 
 /// Resolve a playlist entry against the playlist URL. Returns `None` for
@@ -241,5 +264,90 @@ https://example.com/streams/movie.m3u8
     fn empty_playlist_yields_no_channels() {
         assert!(parse_m3u("", "https://example.com/list.m3u").is_empty());
         assert!(parse_m3u("#EXTM3U\n", "https://example.com/list.m3u").is_empty());
+    }
+
+    #[test]
+    fn handles_crlf_bom_and_blank_lines() {
+        let text = "\u{feff}#EXTM3U\r\n\r\n#EXTINF:-1 group-title=\"Sports\",CRLF One\r\n\
+                    https://example.com/one.m3u8\r\n\r\n\
+                    #EXTINF:-1,CRLF Two\r\nhttps://example.com/two.m3u8\r\n";
+        let channels = parse_m3u(text, "https://example.com/list.m3u");
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].name, "CRLF One");
+        assert_eq!(channels[0].category, "Sports");
+        assert_eq!(channels[0].stream_url, "https://example.com/one.m3u8");
+        assert_eq!(channels[1].name, "CRLF Two");
+    }
+
+    #[test]
+    fn malformed_entries_are_skipped_not_fatal() {
+        let text = "#EXTM3U\n\
+                    #EXTINF:-1 tvg-logo=\"not-a-url\" group-title=\"\",Broken Logo\n\
+                    https://example.com/broken.m3u8\n\
+                    #EXTINF\n\
+                    https://example.com/no-colon.m3u8\n\
+                    #EXTINF:-1,No URL Follows\n\
+                    #EXTINF:-1,Good\n\
+                    https://example.com/good.m3u8\n\
+                    udp://239.0.0.1:1234\n";
+        let channels = parse_m3u(text, "https://example.com/list.m3u");
+        // Broken-logo entry keeps the channel but drops the bad logo;
+        // the entry after the colon-less #EXTINF still gets its URL.
+        assert_eq!(channels.len(), 3);
+        assert_eq!(channels[0].name, "Broken Logo");
+        assert!(channels[0].logo_url.is_none());
+        assert_eq!(channels[0].category, "My Playlist");
+        assert_eq!(channels[2].name, "Good");
+    }
+
+    #[test]
+    fn accepts_single_quoted_attributes() {
+        let text = "#EXTINF:-1 group-title='Sports' tvg-logo='https://example.com/l.png',One\n\
+                    https://example.com/a.m3u8\n";
+        let channels = parse_m3u(text, "https://example.com/list.m3u");
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].category, "Sports");
+        assert_eq!(
+            channels[0].logo_url.as_deref(),
+            Some("https://example.com/l.png")
+        );
+    }
+
+    #[test]
+    fn attribute_keys_must_match_on_a_boundary() {
+        // `xgroup-title` must not satisfy a lookup for `group-title`.
+        let text = "#EXTINF:-1 xgroup-title=\"Wrong\",One\nhttps://example.com/a.m3u8\n";
+        let channels = parse_m3u(text, "https://example.com/list.m3u");
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].category, "My Playlist");
+    }
+
+    #[test]
+    fn strips_pipe_header_suffix_from_stream_urls() {
+        let text = "#EXTINF:-1,One\n\
+                    https://example.com/a.m3u8|User-Agent=SomePlayer/1.0\n";
+        let channels = parse_m3u(text, "https://example.com/list.m3u");
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].stream_url, "https://example.com/a.m3u8");
+    }
+
+    #[test]
+    fn unnamed_entries_and_protocol_relative_urls() {
+        let text = "https://example.com/bare.m3u8\n\
+                    #EXTINF:-1,Protocol Relative\n//cdn.example.com/live.m3u8\n";
+        let channels = parse_m3u(text, "https://example.com/list.m3u");
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].name, "Untitled channel");
+        assert_eq!(channels[1].stream_url, "https://cdn.example.com/live.m3u8");
+    }
+
+    #[test]
+    fn channel_ids_are_stable_and_distinct() {
+        let text = "#EXTINF:-1,One\nhttps://example.com/a.m3u8\n\
+                    #EXTINF:-1,Two\nhttps://example.com/b.m3u8\n";
+        let first = parse_m3u(text, "https://example.com/list.m3u");
+        let second = parse_m3u(text, "https://example.com/other.m3u");
+        assert_eq!(first[0].id, second[0].id);
+        assert_ne!(first[0].id, first[1].id);
     }
 }

@@ -1,15 +1,28 @@
 # APK + RE evidence (CI artifacts only, never committed)
 *.apk
+*.aab
+*.dex
 out/
 evidence/
-*.dex
+
 # Rust / Tauri
 target/
-app/src-tauri/target/
 app/src-tauri/gen/
+# Icons are generated from app/icon.svg (npm run tauri -- icon icon.svg), incl. in CI.
+app/src-tauri/icons/
+
 # Node / Vite
 node_modules/
-app/dist/
-# Misc
+dist/
+.vite/
+*.tsbuildinfo
+
+# Local secrets / environment
+.env
+.env.*
+
+# Editors / OS
 .DS_Store
+Thumbs.db
+.idea/
 *.log

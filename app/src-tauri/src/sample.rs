@@ -544,6 +544,50 @@ mod tests {
     }
 
     #[test]
+    fn sample_ids_and_stream_urls_are_unique() {
+        let mut match_ids: Vec<String> = SampleMatchProvider
+            .matches(0)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        match_ids.sort();
+        match_ids.dedup();
+        assert_eq!(match_ids.len(), SampleMatchProvider.matches(0).len());
+
+        let channels = DemoChannelProvider.channels();
+        let mut urls: Vec<&str> = channels.iter().map(|c| c.stream_url.as_str()).collect();
+        urls.sort_unstable();
+        urls.dedup();
+        assert_eq!(urls.len(), channels.len());
+    }
+
+    #[test]
+    fn sample_matches_have_displayable_fields() {
+        for m in SampleMatchProvider.matches(0) {
+            assert!(!m.home_team.is_empty() && !m.away_team.is_empty(), "{}", m.id);
+            assert!(!m.home_short.is_empty() && !m.away_short.is_empty(), "{}", m.id);
+            assert!(!m.start_label.is_empty(), "{}", m.id);
+            assert!(!m.venue.is_empty(), "{}", m.id);
+            assert!((-1..=1).contains(&m.day_offset), "{}", m.id);
+            if m.status == MatchStatus::Live {
+                assert!(!m.clock_label.is_empty(), "{}", m.id);
+                assert!(!m.channel_ids.is_empty(), "{}", m.id);
+            }
+        }
+    }
+
+    #[test]
+    fn demo_channels_cover_live_and_vod_categories() {
+        let channels = DemoChannelProvider.channels();
+        assert!(channels.iter().any(|c| c.category == "Demo Live"));
+        assert!(channels.iter().any(|c| c.category == "Demo VOD"));
+        for channel in &channels {
+            assert!(channel.stream_url.ends_with(".m3u8"), "{}", channel.id);
+            assert!(!channel.description.is_empty(), "{}", channel.id);
+        }
+    }
+
+    #[test]
     fn match_channel_ids_reference_demo_channels() {
         let channel_ids: Vec<String> = DemoChannelProvider
             .channels()

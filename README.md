@@ -1,43 +1,105 @@
-# Cricfy Desktop (CricDesk)
+# CricDesk
 
-Two-part program, ordered 2026-12-17:
+A cross-platform desktop app for sports fixtures, scores, and HLS
+streaming — for Windows, macOS, and Linux. Built with Rust + Tauri 2
+and a vanilla TypeScript frontend: small, fast, and native-feeling on
+every platform.
 
-1. **Reverse engineering** — full static RE of the Cricfy TV Android APK
-   (`Crikfy_V7.5.apk`, v7.5 build 54, package `app.cricfy.tv`) using
-   [REA](https://github.com/morluto/rea) (`rea-agents@7.2.0`) + JADX,
-   running **only on GitHub Actions CI** (`.github/workflows/re.yml`).
-   The APK is downloaded by CI from its source URL and hash-gated
-   (20,168,036 bytes, SHA-256
-   `43293f09dcd1a7090b9469305f90b46944fffaf440329c1b9e7876698b31b8ba`);
-   it is never committed to this repo. Findings land in
-   [`docs/RE-REPORT.md`](docs/RE-REPORT.md) from CI evidence only.
-2. **Cross-platform desktop app** — "CricDesk", a clean-room
-   feature-shape clone for Windows/macOS/Linux: Rust + Tauri 2 +
-   vanilla TypeScript (lean bundle, no framework runtime; the UI is
-   list/card/player shaped and does not need one). Home live/upcoming,
-   fixtures/scores, channel/category browser, HLS player, favourites,
-   search, settings. Built and tested only on CI
-   (`.github/workflows/app.yml`).
+CricDesk plays streams **you** supply: import your own M3U playlist,
+sign in to your own Xtream Codes provider, or add a single HLS stream
+URL. It also includes clearly labelled demo streams and a sample
+fixtures dataset so every screen works out of the box.
 
-## Hard boundary
+## Download
 
-Cricfy TV is a third-party aggregator listing outside streams. This
-project does **not** extract, embed, or republish pirate stream URLs,
-API keys, tokens, or DRM/paywall bypasses — in the app or in the
-report. Endpoints are reported by host/path shape with secrets
-redacted. CricDesk plays HLS only from clearly legal/free demo
-sources and from playlists/URLs the user adds themselves. Scores and
-fixtures ship as a clearly labelled sample dataset behind a provider
-interface a real API can plug into. Features that cannot be cloned
-without infringing sources are named in the RE report as not cloned,
-with the reason.
+Get the latest build from
+[GitHub Releases](https://github.com/turjaun985123/cricfy-desktop/releases):
 
-## Layout
+| Platform | File |
+| --- | --- |
+| Windows | `CricDesk_*_x64-setup.exe` (installer) or `CricDesk_*_x64_en-US.msi` |
+| macOS | `CricDesk_*_aarch64.dmg` |
+| Linux | `CricDesk_*_amd64.AppImage` or `CricDesk_*_amd64.deb` |
 
-- `re/` — RE pipeline scripts (REA MCP driver, JADX bootstrap, census)
-- `docs/RE-REPORT.md` — evidence-based RE report + feature matrix
-- `app/` — Tauri desktop app (see `app/README.md`)
-- `.github/workflows/re.yml` — RE on CI, evidence as artifacts
-- `.github/workflows/app.yml` — check (fmt/clippy/test/tsc) + 3-OS builds
+Each release includes `SHA256SUMS.txt` so you can verify your download.
 
-No local builds, linters, or tests: CI is the only judge.
+> **Unsigned builds:** releases are not code-signed yet, so Windows
+> SmartScreen and macOS Gatekeeper will warn on first launch. On
+> Windows choose “More info → Run anyway”; on macOS right-click the
+> app and choose “Open”.
+
+## Features
+
+- **Home / Live** — featured live match, live now, coming up, channels.
+- **Fixtures** — filter by All / Live / Today / Tomorrow / Upcoming /
+  Recent, with counts and auto-refreshing scores.
+- **Channels** — browse by category; import an M3U playlist, an
+  Xtream Codes login, or a single stream; remove your channels anytime.
+- **Player** — HLS playback (hls.js, native HLS on macOS) with
+  multi-source **Link 1..N** switching, automatic failover to the next
+  link on a fatal error, a quality selector, a maximum-quality cap,
+  fullscreen, and error recovery with retry.
+- **Favourites** — star matches and channels; saved between launches.
+- **Search** — teams, leagues, sports, venues, channels, categories.
+- **Settings** — autoplay, start muted, quality cap, compact cards,
+  default category, refresh interval, clear local data.
+- **Keyboard shortcuts** — `/` or `Ctrl/Cmd+K` search, `Space`/`K`
+  play-pause, `F` fullscreen, `M` mute, `←`/`→` seek ±10s,
+  `↑`/`↓` volume, `Esc` back.
+
+## Quick start
+
+1. Install CricDesk from the table above and open it. Demo streams and
+   sample fixtures (labelled “Demo” / “Sample”) work immediately.
+2. To watch your own content, open **Channels** and either:
+   - paste your **M3U playlist** URL and choose *Import playlist*, or
+   - enter your own provider's **Xtream Codes** server, username, and
+     password, or
+   - **add a single stream** (`.m3u8` URL) with your own name/category.
+3. Pick a channel or match and press play. If a match has several
+   sources, switch with the **Link 1..N** chips.
+
+Your favourites, settings, and channels are stored only on your device
+(see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#storage)).
+
+## What CricDesk does not include
+
+CricDesk is a clean-room, original app. It ships **no third-party
+channel streams, no API keys or tokens, and no DRM or paywall
+circumvention**. Playback is limited to clearly labelled public demo
+streams and content you add yourself — only add content you have the
+rights to use. Scores and fixtures are a labelled sample dataset
+behind a provider interface a real API can plug into.
+
+The feature shape was informed by a static reverse-engineering study
+of the Cricfy TV Android app (v7.5), run entirely on CI. The findings,
+feature matrix, and what was deliberately *not* cloned (ads, bundled
+accounts/endpoints, tracking) are in
+[docs/RE-REPORT.md](docs/RE-REPORT.md). No stream URLs, keys, or
+secrets from that app are reproduced anywhere in this project.
+
+## Building from source
+
+See [docs/BUILDING.md](docs/BUILDING.md). In short: Node 20+, a stable
+Rust toolchain, the Tauri 2 system dependencies for your OS, then
+`cd app && npm install && npm run tauri dev`.
+
+## Project layout
+
+| Path | What |
+| --- | --- |
+| `app/` | The CricDesk desktop app (Rust + Tauri 2 + TypeScript) |
+| `docs/ARCHITECTURE.md` | How the app is structured |
+| `docs/BUILDING.md` | Prerequisites, dev/build, CI, releases |
+| `docs/RE-REPORT.md` | Reverse-engineering report and feature matrix |
+| `re/` | RE pipeline scripts (run on CI only) |
+| `CHANGELOG.md` | Release history |
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). One rule up front: never add
+stream sources, playlist URLs, or credentials to this repo.
+
+## License
+
+[MIT](LICENSE) © 2026 CricDesk contributors.

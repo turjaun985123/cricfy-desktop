@@ -59,8 +59,12 @@ JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]
 # Quoted long opaque strings assigned to api-key-ish identifiers in source.
 KEY_ASSIGN_RE = re.compile(
     r"(?i)\b(api[_-]?key|app[_-]?key|access[_-]?key|private[_-]?key|"
-    r"client[_-]?secret|secret[_-]?key)\b(\s*[:=]\s*)\"[^\"]*\""
+    r"client[_-]?secret|secret[_-]?key|key|iv|secret|token|password|salt|seed)"
+    r"(\s*[:=]\s*)\"[^\"]*\""
 )
+LONG_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
+QUOTED_OPAQUE_RE = re.compile(r'"([A-Za-z0-9+/=_-]{32,})"')
+BYTE_ARRAY_RE = re.compile(r"\{(\s*-?\d+\s*,){15,}\s*-?\d+\s*\}")
 
 
 def segment_pattern(seg):
@@ -98,7 +102,36 @@ def redact_text(text):
     def _hex(m):
         return m.group(0) if len(m.group(0)) == 64 else "{redacted-hex}"
 
-    return LONG_HEX_RE.sub(_hex, text)
+    text = LONG_HEX_RE.sub(_hex, text)
+
+    def _b64(m):
+        s = m.group(0)
+        opaque = (any(c.isdigit() for c in s) and any(c.isupper() for c in s)
+                  and any(c.islower() for c in s)
+                  and (any(c in "+/=" for c in s) or len(s) >= 56))
+        return "{redacted-base64}" if opaque else s
+
+    text = LONG_B64_RE.sub(_b64, text)
+
+    def _quoted(m):
+        inner = m.group(1)
+        if len(inner) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", inner):
+            return m.group(0)
+        mixed = (any(c.isdigit() for c in inner) and any(c.isupper() for c in inner)
+                 and any(c.islower() for c in inner))
+        return '"{redacted-opaque}"' if mixed else m.group(0)
+
+    text = QUOTED_OPAQUE_RE.sub(_quoted, text)
+
+    def _bytes(m):
+        vals = [int(v) for v in re.findall(r"-?\d+", m.group(0))]
+        # Long byte-range arrays are key/seed material shape; resource-id
+        # arrays (large ints) are not.
+        if vals and all(-128 <= v <= 255 for v in vals):
+            return "{redacted-byte-array}"
+        return m.group(0)
+
+    return BYTE_ARRAY_RE.sub(_bytes, text)
 
 
 def host_shape(url):

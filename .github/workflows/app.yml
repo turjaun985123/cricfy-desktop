@@ -21,6 +21,7 @@ jobs:
   check:
     name: Check (fmt, clippy, tests, frontend)
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -83,16 +84,33 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     needs: check
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: ubuntu-22.04
             args: "--bundles deb,appimage"
+            artifact: cricdesk-linux
+            # Only the finished installers. A bundle/** glob also grabs
+            # the AppImage staging tree (bundle/appimage/*.AppDir),
+            # which roughly tripled the Ubuntu artifact size.
+            bundle-paths: |
+              app/src-tauri/target/release/bundle/deb/*.deb
+              app/src-tauri/target/release/bundle/appimage/*.AppImage
           - platform: windows-latest
             args: "--bundles nsis,msi"
+            artifact: cricdesk-windows
+            bundle-paths: |
+              app/src-tauri/target/release/bundle/nsis/*-setup.exe
+              app/src-tauri/target/release/bundle/msi/*.msi
           - platform: macos-latest
             args: "--bundles app,dmg"
+            artifact: cricdesk-macos
+            # The .dmg contains the .app; uploading the .app directory
+            # as well would double the artifact for no benefit.
+            bundle-paths: |
+              app/src-tauri/target/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +159,9 @@ jobs:
       - name: Upload bundles
         uses: actions/upload-artifact@v4
         with:
-          name: cricdesk-${{ matrix.platform }}
-          path: app/src-tauri/target/release/bundle/**/*
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bundle-paths }}
           if-no-files-found: error
           retention-days: 14
+          # Installers are already compressed; skip re-zipping effort.
+          compression-level: 0

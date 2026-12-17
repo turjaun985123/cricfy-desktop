@@ -72,6 +72,9 @@ const DEFAULT_SETTINGS: Settings = {
 
 const ALLOWED_MAX_HEIGHTS = [0, 360, 480, 720, 1080];
 
+/** Keep in step with package.json / Cargo.toml / tauri.conf.json. */
+const APP_VERSION = "1.0.0";
+
 /* ------------------------------------------------------------------ */
 /* State                                                               */
 /* ------------------------------------------------------------------ */
@@ -328,6 +331,97 @@ function localSave(key: string, value: unknown): void {
   }
 }
 
+/* Loaded data (disk JSON via Rust, or localStorage in preview) is never
+ * trusted blindly: shapes are checked field by field so a corrupt or
+ * hand-edited file degrades to defaults instead of breaking the UI. */
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function sanitizeSettings(value: unknown): Settings {
+  const raw = isRecord(value) ? value : {};
+  const settings: Settings = { ...DEFAULT_SETTINGS };
+  if (typeof raw.autoplay === "boolean") settings.autoplay = raw.autoplay;
+  if (typeof raw.startMuted === "boolean") settings.startMuted = raw.startMuted;
+  if (typeof raw.compactCards === "boolean") {
+    settings.compactCards = raw.compactCards;
+  }
+  if (typeof raw.refreshSeconds === "number" && Number.isFinite(raw.refreshSeconds)) {
+    settings.refreshSeconds = Math.min(300, Math.max(10, Math.round(raw.refreshSeconds)));
+  }
+  if (typeof raw.defaultCategory === "string" && raw.defaultCategory.trim()) {
+    settings.defaultCategory = raw.defaultCategory.trim().slice(0, 64);
+  }
+  if (
+    typeof raw.maxHeight === "number" &&
+    ALLOWED_MAX_HEIGHTS.includes(raw.maxHeight)
+  ) {
+    settings.maxHeight = raw.maxHeight;
+  }
+  return settings;
+}
+
+function sanitizeIdList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+    if (ids.length >= 1000) break;
+  }
+  return ids;
+}
+
+function sanitizeFavourites(value: unknown): Favourites {
+  const raw = isRecord(value) ? value : {};
+  return {
+    channelIds: sanitizeIdList(raw.channelIds),
+    matchIds: sanitizeIdList(raw.matchIds),
+  };
+}
+
+function sanitizeUserChannels(value: unknown): Channel[] {
+  if (!Array.isArray(value)) return [];
+  const seenUrls = new Set<string>();
+  const channels: Channel[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const streamUrl =
+      typeof item.streamUrl === "string" ? item.streamUrl.trim() : "";
+    if (!/^https?:\/\//i.test(streamUrl) || seenUrls.has(streamUrl)) continue;
+    seenUrls.add(streamUrl);
+    const logoUrl =
+      typeof item.logoUrl === "string" && /^https?:\/\//i.test(item.logoUrl)
+        ? item.logoUrl
+        : null;
+    channels.push({
+      id: typeof item.id === "string" && item.id ? item.id : `user-${channels.length}`,
+      name:
+        typeof item.name === "string" && item.name.trim()
+          ? item.name.trim()
+          : "Untitled channel",
+      category:
+        typeof item.category === "string" && item.category.trim()
+          ? item.category.trim()
+          : "My Streams",
+      streamUrl,
+      source: "user",
+      description:
+        typeof item.description === "string"
+          ? item.description
+          : "Stream added by you.",
+      logoUrl,
+    });
+    if (channels.length >= 10000) break;
+  }
+  return channels;
+}
+
 async function persist(
   command: string,
   args: Record<string, unknown>,
@@ -534,8 +628,9 @@ const appEl = document.getElementById("app");
 if (!appEl) throw new Error("missing #app element");
 
 appEl.innerHTML = `
+  <a class="skip-link" href="#view">Skip to content</a>
   <div class="shell">
-    <aside class="sidebar">
+    <aside class="sidebar" aria-label="Sidebar">
       <div class="brand">
         <div class="brand-mark" style="color: var(--accent)">${icon("ball")}</div>
         <div>
@@ -558,15 +653,15 @@ appEl.innerHTML = `
         </div>
         <div class="search-box">
           ${icon("search")}
-          <input id="search-input" type="search" placeholder="Search teams, matches, channels…  ( / )" aria-label="Search" />
+          <input id="search-input" type="search" placeholder="Search teams, matches, channels…  ( / )" aria-label="Search teams, matches and channels" aria-keyshortcuts="/" autocomplete="off" />
         </div>
         <div class="clock" id="clock" aria-hidden="true"></div>
-        <button class="icon-btn" data-action="refresh" title="Refresh scores" aria-label="Refresh scores">${icon("refresh")}</button>
+        <button class="icon-btn" id="refresh-btn" data-action="refresh" title="Refresh scores" aria-label="Refresh scores">${icon("refresh")}</button>
       </header>
-      <main id="view"></main>
+      <main id="view" aria-label="Main content" tabindex="-1"></main>
     </div>
   </div>
-  <div class="toast" id="toast" role="status"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 `;
 
 const viewEl = document.getElementById("view") as HTMLElement;
@@ -589,13 +684,13 @@ function statusPill(match: Match): string {
 function favMatchBtn(match: Match): string {
   const active = isFavMatch(match.id) ? " active" : "";
   const label = isFavMatch(match.id) ? "Remove from favourites" : "Add to favourites";
-  return `<button class="fav-btn${active}" data-action="toggle-fav-match" data-id="${esc(match.id)}" title="${label}" aria-label="${label}">${icon("star")}</button>`;
+  return `<button class="fav-btn${active}" data-action="toggle-fav-match" data-id="${esc(match.id)}" title="${label}" aria-label="${label}" aria-pressed="${isFavMatch(match.id)}">${icon("star")}</button>`;
 }
 
 function favChannelBtn(channel: Channel): string {
   const active = isFavChannel(channel.id) ? " active" : "";
   const label = isFavChannel(channel.id) ? "Remove from favourites" : "Add to favourites";
-  return `<button class="fav-btn${active}" data-action="toggle-fav-channel" data-id="${esc(channel.id)}" title="${label}" aria-label="${label}">${icon("star")}</button>`;
+  return `<button class="fav-btn${active}" data-action="toggle-fav-channel" data-id="${esc(channel.id)}" title="${label}" aria-label="${label}" aria-pressed="${isFavChannel(channel.id)}">${icon("star")}</button>`;
 }
 
 function matchCard(match: Match): string {
@@ -739,7 +834,11 @@ function homeView(): string {
     </section>
     <section class="section">
       ${sectionHead("Coming up")}
-      <div class="grid-cards">${upcoming.slice(0, 3).map(matchCard).join("")}</div>
+      ${
+        upcoming.length > 0
+          ? `<div class="grid-cards">${upcoming.slice(0, 3).map(matchCard).join("")}</div>`
+          : emptyState("Nothing coming up", "No upcoming matches in the sample dataset.")
+      }
     </section>
     <section class="section">
       ${sectionHead("Channels", "Legal demo test streams, plus anything you add yourself")}
@@ -761,7 +860,11 @@ function liveView(): string {
     </section>
     <section class="section">
       ${sectionHead("Demo live streams", "Public test streams published for player testing")}
-      <div class="channel-grid">${demoLive.map(channelCard).join("")}</div>
+      ${
+        demoLive.length > 0
+          ? `<div class="channel-grid">${demoLive.map(channelCard).join("")}</div>`
+          : emptyState("No demo live streams", "The built-in demo live streams could not be loaded.")
+      }
     </section>
     ${
       userChannels.length > 0
@@ -791,7 +894,7 @@ function fixturesView(): string {
         matchesFixtureFilter(m, filter.key),
       ).length;
       const active = state.fixtureFilter === filter.key ? " active" : "";
-      return `<button class="chip${active}" data-action="fixture-filter" data-filter="${filter.key}">${filter.label} (${count})</button>`;
+      return `<button class="chip${active}" data-action="fixture-filter" data-filter="${filter.key}" aria-pressed="${state.fixtureFilter === filter.key}">${filter.label} (${count})</button>`;
     })
     .join("");
   return `
@@ -800,7 +903,11 @@ function fixturesView(): string {
     ${
       filtered.length > 0
         ? `<div class="grid-cards">${filtered.map(matchCard).join("")}</div>`
-        : emptyState("No matches here", "Try a different filter.")
+        : emptyState(
+            "No matches here",
+            "No sample matches match this filter right now.",
+            `<button class="btn primary" data-action="fixture-filter" data-filter="all">Show all matches</button>`,
+          )
     }
     <p class="hint" style="margin-top:18px">
       These fixtures and scores are built-in sample data, clearly labelled as such.
@@ -814,7 +921,7 @@ function channelsView(): string {
   const chips = cats
     .map((category) => {
       const active = state.selectedCategory === category ? " active" : "";
-      return `<button class="chip${active}" data-action="category" data-category="${esc(category)}">${esc(category)}</button>`;
+      return `<button class="chip${active}" data-action="category" data-category="${esc(category)}" aria-pressed="${state.selectedCategory === category}">${esc(category)}</button>`;
     })
     .join("");
   const filtered =
@@ -823,14 +930,14 @@ function channelsView(): string {
       : allChannels().filter((c) => c.category === state.selectedCategory);
 
   const importMsg = state.importMessage
-    ? `<div class="form-msg ${state.importMessage.kind}" id="import-msg">${esc(state.importMessage.text)}</div>`
-    : `<div class="form-msg" id="import-msg"></div>`;
+    ? `<div class="form-msg ${state.importMessage.kind}" id="import-msg" role="status" aria-live="polite">${esc(state.importMessage.text)}</div>`
+    : `<div class="form-msg" id="import-msg" role="status" aria-live="polite"></div>`;
   const directMsg = state.directMessage
-    ? `<div class="form-msg ${state.directMessage.kind}" id="direct-msg">${esc(state.directMessage.text)}</div>`
-    : `<div class="form-msg" id="direct-msg"></div>`;
+    ? `<div class="form-msg ${state.directMessage.kind}" id="direct-msg" role="status" aria-live="polite">${esc(state.directMessage.text)}</div>`
+    : `<div class="form-msg" id="direct-msg" role="status" aria-live="polite"></div>`;
   const xtreamMsg = state.xtreamMessage
-    ? `<div class="form-msg ${state.xtreamMessage.kind}" id="xtream-msg">${esc(state.xtreamMessage.text)}</div>`
-    : `<div class="form-msg" id="xtream-msg"></div>`;
+    ? `<div class="form-msg ${state.xtreamMessage.kind}" id="xtream-msg" role="status" aria-live="polite">${esc(state.xtreamMessage.text)}</div>`
+    : `<div class="form-msg" id="xtream-msg" role="status" aria-live="polite"></div>`;
 
   return `
     <div class="eyebrow">Browse</div>
@@ -840,7 +947,8 @@ function channelsView(): string {
         ? `<div class="channel-grid">${filtered.map(channelCard).join("")}</div>`
         : emptyState(
             "No channels in this category",
-            "Import a playlist or add a stream URL below.",
+            "Import a playlist or add a stream URL below, or browse everything.",
+            `<button class="btn primary" data-action="category" data-category="All">Show all channels</button>`,
           )
     }
     <div class="two-col">
@@ -973,7 +1081,9 @@ function searchView(): string {
   if (matches.length === 0 && channels.length === 0) {
     return emptyState(
       `No results for “${state.searchQuery.trim()}”`,
-      "Try a team name, a sport, or a channel category.",
+      "Try a team name, a sport, or a channel category — or browse the full channel list.",
+      `<button class="btn" data-action="clear-search">Clear search</button>
+       <button class="btn primary" data-action="nav" data-view="channels">Browse channels</button>`,
     );
   }
   return `
@@ -1082,9 +1192,21 @@ function settingsView(): string {
         </div>
       </section>
       <section class="panel">
+        <h3>Keyboard shortcuts</h3>
+        <dl class="shortcut-list">
+          <div><dt><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Focus search</dd></div>
+          <div><dt><kbd>Esc</kbd></dt><dd>Leave the player / clear search</dd></div>
+          <div><dt><kbd>Space</kbd> or <kbd>K</kbd></dt><dd>Play / pause (player)</dd></div>
+          <div><dt><kbd>F</kbd></dt><dd>Fullscreen (player)</dd></div>
+          <div><dt><kbd>M</kbd></dt><dd>Mute / unmute (player)</dd></div>
+          <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Seek 10 seconds (player)</dd></div>
+          <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Volume (player)</dd></div>
+        </dl>
+      </section>
+      <section class="panel">
         <h3>About CricDesk</h3>
         <p class="hint">
-          Version 0.1.0. Scores and fixtures are a built-in sample dataset,
+          Version ${APP_VERSION}. Scores and fixtures are a built-in sample dataset,
           labelled “Sample” in the UI, with live clocks simulated locally.
           Built-in channels are public demo/test HLS streams (Apple, Mux,
           Akamai, Unified Streaming, Bitmovin). Any other stream in the app is
@@ -1118,7 +1240,7 @@ function playerView(): string {
                const source = channelById(sourceId);
                const active = index === state.playerSourceIndex ? " active" : "";
                const title = source ? ` title="${esc(source.name)}"` : "";
-               return `<button class="chip${active}" data-action="player-source" data-index="${index}"${title}>Link ${index + 1}</button>`;
+               return `<button class="chip${active}" data-action="player-source" data-index="${index}"${title} aria-pressed="${index === state.playerSourceIndex}" aria-label="Play Link ${index + 1}${source ? `: ${esc(source.name)}` : ""}">Link ${index + 1}</button>`;
              })
              .join("")}
          </div>`
@@ -1144,14 +1266,14 @@ function playerView(): string {
       ${favChannelBtn(channel)}
     </div>
     <div class="player-wrap" id="player-wrap">
-      <video id="player-video" controls playsinline></video>
-      <div class="player-overlay" id="player-overlay"></div>
+      <video id="player-video" controls playsinline aria-label="Video player: ${esc(channel.name)}"></video>
+      <div class="player-overlay" id="player-overlay" aria-live="polite"></div>
     </div>
     <div class="player-bar">
       <button class="btn" data-action="player-toggle" id="player-toggle-btn">${icon("pause")} Pause</button>
       <button class="btn" data-action="player-mute" id="player-mute-btn">${icon("volume")} Unmute</button>
       <label class="hint" for="quality-select">Quality</label>
-      <select id="quality-select" disabled>
+      <select id="quality-select" disabled aria-label="Playback quality">
         <option value="-1">Auto</option>
       </select>
       <span class="spacer"></span>
@@ -1159,6 +1281,11 @@ function playerView(): string {
     </div>
     ${sourceChips}
     ${failoverNote}
+    <p class="hint player-keys">
+      Keys: <kbd>Space</kbd> play/pause · <kbd>F</kbd> fullscreen ·
+      <kbd>M</kbd> mute · <kbd>←</kbd><kbd>→</kbd> seek 10s ·
+      <kbd>↑</kbd><kbd>↓</kbd> volume · <kbd>Esc</kbd> back
+    </p>
     <p class="now-playing">
       ${esc(channel.description)}<br />
       Source: ${esc(streamHost(channel.streamUrl))} · ${esc(sourceNote)}
@@ -1188,7 +1315,8 @@ function renderNav(): void {
       item.view === "live" && liveCount > 0
         ? `<span class="nav-badge">${liveCount}</span>`
         : "";
-    return `<button class="nav-btn${active}" data-action="nav" data-view="${item.view}">${icon(item.icon)}<span>${item.label}</span>${badge}</button>`;
+    const current = active ? ' aria-current="page"' : "";
+    return `<button class="nav-btn${active}" data-action="nav" data-view="${item.view}"${current}>${icon(item.icon)}<span>${item.label}</span>${badge}</button>`;
   }).join("");
 }
 
@@ -1356,12 +1484,19 @@ function showPlayerLoading(): void {
 function showPlayerError(message: string): void {
   playerError = message;
   showPlayerOverlay(
-    `<div class="box">
+    `<div class="box" role="alert">
        <h3>Stream could not be played</h3>
        <p>${esc(message)}</p>
        <button class="btn primary" data-action="player-retry">${icon("refresh")} Retry</button>
        <button class="btn" data-action="nav" data-view="channels">Back to channels</button>
      </div>`,
+  );
+}
+
+function showPlayerNote(message: string): void {
+  if (playerError) return;
+  showPlayerOverlay(
+    `<div class="box"><div class="spinner"></div><p>${esc(message)}</p></div>`,
   );
 }
 
@@ -1475,39 +1610,68 @@ function setupPlayer(): void {
   };
 
   if (Hls.isSupported()) {
-    let recoveredNetwork = false;
-    let recoveredMedia = false;
-    hls = new Hls({ enableWorker: true });
-    hls.loadSource(channel.streamUrl);
-    hls.attachMedia(video);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+    // Bounded in-place recovery before giving up on this source:
+    // network errors retry loading with backoff, media errors try the
+    // documented recoverMediaError / swapAudioCodec sequence. Only
+    // when those are exhausted do we fail over to the next Link.
+    let networkRetries = 0;
+    let mediaRecoveries = 0;
+    let retryTimer: number | undefined;
+    const player = new Hls({
+      enableWorker: true,
+      backBufferLength: 30,
+    });
+    hls = player;
+    player.loadSource(channel.streamUrl);
+    player.attachMedia(video);
+    player.on(Hls.Events.MANIFEST_PARSED, () => {
       populateQualityLevels();
       applyQualityCap();
       maybePlay();
     });
-    hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+    player.on(Hls.Events.LEVEL_SWITCHED, () => {
       applyQualityCap();
     });
-    hls.on(Hls.Events.ERROR, (_event, data) => {
-      if (!data.fatal || !hls) return;
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
-        recoveredNetwork = true;
-        hls.startLoad();
+    player.on(Hls.Events.FRAG_LOADED, () => {
+      // Playback is healthy again; future hiccups get a fresh budget.
+      networkRetries = 0;
+      mediaRecoveries = 0;
+    });
+    player.on(Hls.Events.ERROR, (_event, data) => {
+      if (!data.fatal || hls !== player) return;
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+        networkRetries += 1;
+        const delayMs = 1000 * 2 ** (networkRetries - 1);
+        showPlayerNote(
+          `Connection problem — reconnecting (attempt ${networkRetries} of 3)…`,
+        );
+        window.clearTimeout(retryTimer);
+        retryTimer = window.setTimeout(() => {
+          if (hls === player && state.view === "player") player.startLoad();
+        }, delayMs);
         return;
       }
-      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
-        recoveredMedia = true;
-        hls.recoverMediaError();
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+        mediaRecoveries += 1;
+        showPlayerNote("Recovering playback…");
+        if (mediaRecoveries === 2) player.swapAudioCodec();
+        player.recoverMediaError();
         return;
       }
+      window.clearTimeout(retryTimer);
       if (tryPlayerFailover()) return;
+      const linksNote =
+        state.playerSources.length > 1
+          ? ` All ${state.playerSources.length} links were tried.`
+          : "";
       showPlayerError(
-        "The stream host could not be reached, or it blocks playback from " +
-          "apps like this one (CORS / hotlink protection). Demo streams and " +
-          "playlists you control should play fine." +
-          (state.playerSources.length > 1
-            ? ` All ${state.playerSources.length} links were tried.`
-            : ""),
+        (data.type === Hls.ErrorTypes.MEDIA_ERROR
+          ? "This stream uses a format or codec the player could not decode. " +
+            "Try another link or channel."
+          : "The stream host could not be reached, or it blocks playback from " +
+            "apps like this one (CORS / hotlink protection). Check your " +
+            "connection, then retry. Demo streams and playlists you control " +
+            "should play fine.") + linksNote,
       );
     });
   } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -1536,7 +1700,10 @@ function refreshFavButtons(action: string, id: string, active: boolean): void {
   document
     .querySelectorAll<HTMLElement>(`[data-action="${action}"]`)
     .forEach((el) => {
-      if (el.dataset.id === id) el.classList.toggle("active", active);
+      if (el.dataset.id === id) {
+        el.classList.toggle("active", active);
+        el.setAttribute("aria-pressed", String(active));
+      }
     });
 }
 
@@ -1585,7 +1752,21 @@ async function removeUserChannel(id: string, cardEl: HTMLElement | null): Promis
 }
 
 async function refreshMatches(manual = false): Promise<void> {
-  state.matches = await invokeOr<Match[]>("get_matches", {}, () => state.matches);
+  const refreshBtn = document.getElementById(
+    "refresh-btn",
+  ) as HTMLButtonElement | null;
+  if (manual && refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.setAttribute("aria-busy", "true");
+  }
+  try {
+    state.matches = await invokeOr<Match[]>("get_matches", {}, () => state.matches);
+  } finally {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.removeAttribute("aria-busy");
+    }
+  }
   if (
     state.view === "home" ||
     state.view === "live" ||
@@ -1613,6 +1794,51 @@ function setFormMessage(id: string, kind: "ok" | "error", text: string): void {
   el.textContent = text;
 }
 
+/** Turn a backend import failure into an actionable sentence. Backend
+ * messages never contain the playlist URL or Xtream password. */
+function friendlyImportError(error: Error, what: string): string {
+  const raw = error.message;
+  const lower = raw.toLowerCase();
+  if (lower.includes("timed out") || lower.includes("too long")) {
+    return `${what} timed out. Check your internet connection and that the server is up, then try again.`;
+  }
+  if (lower.includes("could not connect")) {
+    return `${what} could not connect. Check the address (host and port) and your internet connection.`;
+  }
+  if (lower.includes("401") || lower.includes("403") || lower.includes("refused")) {
+    return `${what} was refused by the server. ${raw}`;
+  }
+  if (lower.includes("no playable") || lower.includes("web page")) {
+    return `${what} downloaded, but it is not a usable playlist: ${raw}`;
+  }
+  return `${what} failed: ${raw}`;
+}
+
+/** Disable a form while its import runs, with a spinner on the button. */
+function setFormBusy(
+  formId: string,
+  submitId: string,
+  busy: boolean,
+  busyLabel: string,
+  idleHtml: string,
+): void {
+  const form = document.getElementById(formId) as HTMLFormElement | null;
+  if (form) {
+    form.setAttribute("aria-busy", String(busy));
+    form
+      .querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button")
+      .forEach((el) => {
+        el.disabled = busy;
+      });
+  }
+  const submitBtn = document.getElementById(submitId);
+  if (submitBtn) {
+    submitBtn.innerHTML = busy
+      ? `<span class="spinner small" aria-hidden="true"></span> ${esc(busyLabel)}`
+      : idleHtml;
+  }
+}
+
 async function mergeImportedChannels(
   imported: Channel[],
 ): Promise<{ fresh: number; skipped: number }> {
@@ -1626,6 +1852,9 @@ async function mergeImportedChannels(
 }
 
 function importedMessage(fresh: number, skipped: number): string {
+  if (fresh === 0 && skipped > 0) {
+    return `Nothing new to import — all ${skipped} channel(s) are already in your list.`;
+  }
   return (
     `Imported ${fresh} channel(s)` +
     (skipped > 0 ? `, skipped ${skipped} duplicate(s).` : ".")
@@ -1701,7 +1930,15 @@ async function addDirectChannel(
   state.userChannels = [channel, ...state.userChannels];
   await saveUserChannels();
   state.selectedCategory = "All";
-  state.directMessage = { kind: "ok", text: `Added “${name}”.` };
+  const notHls = !/\.m3u8($|\?)/i.test(url);
+  state.directMessage = {
+    kind: "ok",
+    text:
+      `Added “${name}”.` +
+      (notHls
+        ? " Note: the URL does not end in .m3u8 — if it is not an HLS stream it may not play."
+        : ""),
+  };
   render();
   toast(`Added “${name}”.`);
 }
@@ -1770,6 +2007,16 @@ document.addEventListener("click", (event) => {
         (target.dataset.filter as FixtureFilter | undefined) ?? "all";
       renderView(true);
       break;
+    case "clear-search": {
+      state.searchQuery = "";
+      const input = document.getElementById("search-input") as HTMLInputElement | null;
+      if (input) {
+        input.value = "";
+        input.focus();
+      }
+      renderView();
+      break;
+    }
     case "search-suggestion": {
       const query = target.dataset.query ?? "";
       state.searchQuery = query;
@@ -1831,13 +2078,9 @@ document.addEventListener("click", (event) => {
       }
       break;
     }
-    case "player-fullscreen": {
-      const wrap = document.getElementById("player-wrap");
-      if (wrap) {
-        wrap.requestFullscreen().catch(() => toast("Fullscreen was blocked."));
-      }
+    case "player-fullscreen":
+      toggleFullscreen();
       break;
-    }
     case "player-retry":
       playerError = null;
       failoverTried = new Set([state.playerSourceIndex]);
@@ -1901,21 +2144,25 @@ document.addEventListener("submit", (event) => {
       setFormMessage("import-msg", "error", "Enter a valid http(s) playlist URL.");
       return;
     }
-    const submitBtn = document.getElementById(
+    setFormBusy(
+      "playlist-form",
       "playlist-submit",
-    ) as HTMLButtonElement | null;
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Importing…";
-    }
+      true,
+      "Importing…",
+      `${icon("plus")} Import playlist`,
+    );
     setFormMessage("import-msg", "ok", "Downloading and parsing playlist…");
     importPlaylist(url).catch((error: Error) => {
-      state.importMessage = { kind: "error", text: error.message };
-      setFormMessage("import-msg", "error", error.message);
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.innerHTML = `${icon("plus")} Import playlist`;
-      }
+      const text = friendlyImportError(error, "Playlist import");
+      state.importMessage = { kind: "error", text };
+      setFormMessage("import-msg", "error", text);
+      setFormBusy(
+        "playlist-form",
+        "playlist-submit",
+        false,
+        "",
+        `${icon("plus")} Import playlist`,
+      );
     });
   }
 
@@ -1957,25 +2204,29 @@ document.addEventListener("submit", (event) => {
       setFormMessage("xtream-msg", "error", "Enter both a username and a password.");
       return;
     }
-    const submitBtn = document.getElementById(
+    setFormBusy(
+      "xtream-form",
       "xtream-submit",
-    ) as HTMLButtonElement | null;
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Connecting…";
-    }
+      true,
+      "Connecting…",
+      `${icon("plus")} Import from Xtream`,
+    );
     setFormMessage("xtream-msg", "ok", "Signing in and downloading playlist…");
     importXtream(server, username, password).catch((error: Error) => {
-      state.xtreamMessage = { kind: "error", text: error.message };
-      setFormMessage("xtream-msg", "error", error.message);
+      const text = friendlyImportError(error, "Xtream import");
+      state.xtreamMessage = { kind: "error", text };
+      setFormMessage("xtream-msg", "error", text);
+      setFormBusy(
+        "xtream-form",
+        "xtream-submit",
+        false,
+        "",
+        `${icon("plus")} Import from Xtream`,
+      );
       const passwordInput = document.getElementById(
         "xtream-password",
       ) as HTMLInputElement | null;
       if (passwordInput) passwordInput.value = "";
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.innerHTML = `${icon("plus")} Import from Xtream`;
-      }
     });
   }
 });
@@ -1992,15 +2243,123 @@ searchInput.addEventListener("input", () => {
   renderView();
 });
 
+function playerVideo(): HTMLVideoElement | null {
+  return document.getElementById("player-video") as HTMLVideoElement | null;
+}
+
+function toggleFullscreen(): void {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => undefined);
+    return;
+  }
+  const wrap = document.getElementById("player-wrap");
+  if (wrap) {
+    wrap.requestFullscreen().catch(() => toast("Fullscreen was blocked."));
+  }
+}
+
 document.addEventListener("keydown", (event) => {
   const target = event.target as HTMLElement;
   const typing =
     target.tagName === "INPUT" ||
     target.tagName === "TEXTAREA" ||
-    target.tagName === "SELECT";
-  if (event.key === "/" && !typing) {
+    target.tagName === "SELECT" ||
+    target.isContentEditable;
+
+  // Search focus works from anywhere except while typing elsewhere.
+  if (
+    (event.key === "/" && !typing) ||
+    ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")
+  ) {
     event.preventDefault();
     searchInput.focus();
+    searchInput.select();
+    return;
+  }
+
+  if (event.key === "Escape") {
+    if (document.fullscreenElement) return; // Browser exits fullscreen.
+    if (target === searchInput && searchInput.value) {
+      searchInput.value = "";
+      state.searchQuery = "";
+      if (state.view === "search") renderView();
+      return;
+    }
+    if (typing) {
+      target.blur();
+      return;
+    }
+    if (state.view === "player") {
+      setView("channels");
+    }
+    return;
+  }
+
+  // Player shortcuts. Buttons/selects/video keep their native key
+  // behaviour (Space activates a focused button, arrows move in the
+  // quality select, native controls handle their own keys).
+  if (state.view !== "player" || typing || event.ctrlKey || event.metaKey) {
+    return;
+  }
+  const video = playerVideo();
+  if (!video) return;
+  const onControl =
+    target.tagName === "BUTTON" ||
+    target.tagName === "VIDEO" ||
+    target.tagName === "A";
+
+  switch (event.key) {
+    case " ":
+    case "k":
+    case "K": {
+      if (onControl && event.key === " ") return;
+      event.preventDefault();
+      if (video.paused) {
+        hidePlayerOverlay();
+        void video.play().catch(() => undefined);
+      } else {
+        video.pause();
+      }
+      syncPlayerButtons();
+      break;
+    }
+    case "f":
+    case "F":
+      event.preventDefault();
+      toggleFullscreen();
+      break;
+    case "m":
+    case "M":
+      event.preventDefault();
+      video.muted = !video.muted;
+      syncPlayerButtons();
+      toast(video.muted ? "Muted" : "Unmuted");
+      break;
+    case "ArrowLeft":
+    case "ArrowRight": {
+      if (onControl) return;
+      if (!Number.isFinite(video.duration)) return;
+      event.preventDefault();
+      const delta = event.key === "ArrowRight" ? 10 : -10;
+      video.currentTime = Math.min(
+        video.duration,
+        Math.max(0, video.currentTime + delta),
+      );
+      break;
+    }
+    case "ArrowUp":
+    case "ArrowDown": {
+      if (onControl) return;
+      event.preventDefault();
+      const delta = event.key === "ArrowUp" ? 0.1 : -0.1;
+      video.volume = Math.min(1, Math.max(0, video.volume + delta));
+      if (delta > 0) video.muted = false;
+      syncPlayerButtons();
+      toast(`Volume ${Math.round(video.volume * 100)}%`);
+      break;
+    }
+    default:
+      break;
   }
 });
 
@@ -2019,7 +2378,9 @@ function updateClock(): void {
 }
 
 async function init(): Promise<void> {
-  viewEl.innerHTML = '<div class="loading-note">Loading CricDesk…</div>';
+  viewEl.innerHTML =
+    '<div class="loading-note" role="status"><div class="spinner"></div>' +
+    "<p>Loading CricDesk…</p></div>";
   renderNav();
   renderTopbar();
   updateClock();
@@ -2040,14 +2401,12 @@ async function init(): Promise<void> {
       invokeOr<Channel[]>("get_channels", {}, () => FALLBACK_CHANNELS),
     ]);
 
-  // Merge over defaults so settings saved by older versions (without
-  // newer fields such as maxHeight) still load.
-  state.settings = { ...DEFAULT_SETTINGS, ...settings };
-  if (!ALLOWED_MAX_HEIGHTS.includes(state.settings.maxHeight)) {
-    state.settings.maxHeight = 0;
-  }
-  state.favourites = favourites;
-  state.userChannels = userChannels;
+  // Validate everything that came off disk before trusting it (this
+  // also merges settings over defaults, so files saved by older
+  // versions without newer fields such as maxHeight still load).
+  state.settings = sanitizeSettings(settings);
+  state.favourites = sanitizeFavourites(favourites);
+  state.userChannels = sanitizeUserChannels(userChannels);
   state.matches = matches;
   state.demoChannels = demoChannels;
   state.selectedCategory = categories().includes(state.settings.defaultCategory)
