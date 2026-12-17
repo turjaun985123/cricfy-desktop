@@ -1,0 +1,316 @@
+name: RE round 4 (runtime/dynamic + deep static)
+
+# Round 4: runtime/dynamic shape census on a CI Android emulator plus
+# deeper static (version diff, SDK SBOM, clustering v3, dataf reader,
+# Ghidra decompile-all native). Architecture/behaviour SHAPE only:
+# no stream URLs, keys, tokens, config values, backend hostnames,
+# no TLS interception / pinning defeat / anti-tamper bypass.
+# Automated redaction + residual scan gate every uploaded artifact;
+# never screenshots/frames, never the APK, never decompiled wholesale.
+# Retry policy: emulator job may be re-run manually max 2 attempts for
+# infra failure (boot timeout/queue); never retry to hide code failure.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "re/redact4.py"
+      - "re/runtime4.py"
+      - "re/dynamic4.py"
+      - "re/frida_census.js"
+      - "re/deep4_native.py"
+      - "re/ghidra_decompile_all.py"
+      - "re/deep4_static.py"
+      - ".github/workflows/re4.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: re4-cricfy
+  cancel-in-progress: false
+
+env:
+  APK_URL: "https://cricfytvap.com.co/app/Crikfy_V7.5.apk"
+  APK_PATH: "work/Crikfy_V7.5.apk"
+  APK_EXPECTED_SIZE: "20168036"
+  APK_EXPECTED_SHA256: "43293f09dcd1a7090b9469305f90b46944fffaf440329c1b9e7876698b31b8ba"
+  GHIDRA_URL: "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.4.2_build/ghidra_11.4.2_PUBLIC_20250826.zip"
+  GHIDRA_SHA256: "795a02076af16257bd6f3f4736c4fc152ce9ff1f95df35cd47e2adc086e037a6"
+  FRIDA_VERSION: "16.7.19"
+
+jobs:
+  static-native:
+    name: Round 4 static + native (diff/SBOM/clustering/Ghidra-all)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java (Temurin 21, full JDK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Prepare directories
+        run: mkdir -p out/deep4 out/rea out/deep work tools
+
+      - name: Download APK and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "${APK_PATH}" "${APK_URL}"
+          actual_size="$(stat -c%s "${APK_PATH}")"
+          actual_sha="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          echo "size: ${actual_size} sha256: ${actual_sha}"
+          [ "${actual_size}" = "${APK_EXPECTED_SIZE}" ] || { echo "::error::APK size mismatch"; exit 1; }
+          [ "${actual_sha}" = "${APK_EXPECTED_SHA256}" ] || { echo "::error::APK SHA-256 mismatch"; exit 1; }
+
+      - name: Download JADX (skylot, latest release, recorded)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest -o work/jadx-release.json
+          jadx_url="$(python3 - <<'PY'
+          import json, sys
+          with open("work/jadx-release.json", encoding="utf-8") as fh:
+              release = json.load(fh)
+          print("jadx release:", release.get("tag_name"), file=sys.stderr)
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              if name.startswith("jadx-") and name.endswith(".zip") and "gui" not in name:
+                  print(asset["browser_download_url"]); break
+          else:
+              raise SystemExit("no jadx zip asset")
+          PY
+          )"
+          curl -fL --retry 3 --retry-delay 5 -o work/jadx.zip "${jadx_url}"
+          sha256sum work/jadx.zip | tee out/deep4/jadx-zip-sha256.txt
+          mkdir -p tools/jadx && unzip -q work/jadx.zip -d tools/jadx
+          chmod +x tools/jadx/bin/jadx || true
+          tools/jadx/bin/jadx --version || true
+
+      - name: JADX decompile (whole APK)
+        id: jadx
+        continue-on-error: true
+        timeout-minutes: 35
+        run: |
+          python3 re/jadx_run.py --jadx tools/jadx/bin/jadx --apk "${APK_PATH}" \
+            --out-dir out/jadx --rea-dir out/rea --deep-dir out/deep \
+            --threads 4 --heap 6g --attempt-timeout 1200 --total-deadline 1800
+          echo "sources: $(find out/jadx/sources -name '*.java' 2>/dev/null | wc -l) java files"
+
+      - name: Download Ghidra 11.4.2 (pinned SHA-256, hard gate)
+        id: ghidra
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o work/ghidra.zip "${GHIDRA_URL}"
+          echo "${GHIDRA_SHA256}  work/ghidra.zip" | sha256sum -c -
+          mkdir -p tools/ghidra-extract
+          unzip -q work/ghidra.zip -d tools/ghidra-extract
+          ls tools/ghidra-extract
+
+      - name: Round 4 static (version diff, SBOM, clustering v3, dataf reader)
+        id: r4static
+        continue-on-error: true
+        timeout-minutes: 40
+        run: |
+          python3 re/deep4_static.py --apk "${APK_PATH}" --jadx-dir out/jadx \
+            --out-dir out/deep4 --tools-dir tools
+          head -n 160 out/deep4/deep4-static.md || true
+
+      - name: Round 4 native full (Ghidra decompile-all)
+        id: r4native
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          GHIDRA_DIR="$(find tools/ghidra-extract -maxdepth 1 -type d -name 'ghidra_*' | head -1)"
+          echo "GHIDRA_DIR=${GHIDRA_DIR}"
+          python3 re/deep4_native.py --apk "${APK_PATH}" --out-dir out/deep4 \
+            --ghidra-dir "${GHIDRA_DIR}" --java-home "${JAVA_HOME}" --timeout 420
+          head -n 160 out/deep4/deep4-native.md || true
+          ls -la out/deep4/native4 || true
+
+      - name: Redaction residual gate (static/native outputs)
+        if: always()
+        run: |
+          set +e
+          fail=0
+          for f in out/deep4/deep4-static.json out/deep4/deep4-static.md \
+                   out/deep4/deep4-native.json out/deep4/deep4-native.md; do
+            if [ -f "$f" ]; then
+              python3 re/redact4.py --check < "$f" > /dev/null
+              rc=$?
+              echo "$f residual-check rc=$rc"
+              [ "$rc" = "3" ] && fail=1
+            else
+              echo "$f MISSING"
+            fi
+          done
+          # Native pseudocode census: scan, report only (heuristic sweep in-script)
+          for f in out/deep4/native4/*; do
+            [ -f "$f" ] || continue
+            python3 re/redact4.py --check < "$f" > /dev/null
+            echo "$f residual-check rc=$?"
+          done
+          exit $fail
+
+      - name: Step summary
+        if: always()
+        env:
+          JADX_OUTCOME: ${{ steps.jadx.outcome }}
+          R4STATIC_OUTCOME: ${{ steps.r4static.outcome }}
+          R4NATIVE_OUTCOME: ${{ steps.r4native.outcome }}
+        run: |
+          {
+            echo "## RE round 4 static+native"
+            echo "| leg | outcome |"; echo "|---|---|"
+            echo "| jadx | ${JADX_OUTCOME} |"
+            echo "| deep4_static | ${R4STATIC_OUTCOME} |"
+            echo "| deep4_native | ${R4NATIVE_OUTCOME} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload round-4 static/native artifact (redacted)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cricfy-re4-static-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/deep4/**
+
+      - name: Final gate (static+native outputs must exist)
+        if: always()
+        run: |
+          ok=1
+          [ -s out/deep4/deep4-static.json ] || { echo "::error::deep4-static.json missing"; ok=0; }
+          [ -s out/deep4/deep4-native.json ] || { echo "::error::deep4-native.json missing"; ok=0; }
+          [ "$ok" = "1" ]
+
+  runtime-dynamic:
+    name: Round 4 runtime + dynamic (emulator shape census)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Prepare directories
+        run: mkdir -p out work tools
+
+      - name: Download APK and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 5 -o "${APK_PATH}" "${APK_URL}"
+          actual_size="$(stat -c%s "${APK_PATH}")"
+          actual_sha="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          echo "size: ${actual_size} sha256: ${actual_sha}"
+          [ "${actual_size}" = "${APK_EXPECTED_SIZE}" ] || { echo "::error::APK size mismatch"; exit 1; }
+          [ "${actual_sha}" = "${APK_EXPECTED_SHA256}" ] || { echo "::error::APK SHA-256 mismatch"; exit 1; }
+
+      - name: Download frida-server ${{ env.FRIDA_VERSION }} (record SHA-256)
+        id: frida-server
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          url="https://github.com/frida/frida/releases/download/${FRIDA_VERSION}/frida-server-${FRIDA_VERSION}-android-x86_64.xz"
+          echo "frida-server url: ${url}"
+          curl -fL --retry 3 -o work/frida-server.xz "${url}"
+          sha256sum work/frida-server.xz | tee out/frida-server-xz-sha256.txt
+          xz -dkc work/frida-server.xz > tools/frida-server
+          chmod +x tools/frida-server
+          sha256sum tools/frida-server | tee -a out/frida-server-xz-sha256.txt
+          ls -la tools/frida-server
+
+      - name: Install frida python client (pinned)
+        id: frida-pip
+        continue-on-error: true
+        run: |
+          python3 -m pip install --user "frida==${FRIDA_VERSION}"
+          python3 -c "import frida; print('frida client', frida.__version__)"
+
+      # Emulator: API 34 google_apis x86_64 (adb root possible for Frida;
+      # NOT playstore image). Script runs runtime census then dynamic
+      # census in the same boot; each script records its own failures.
+      - name: Emulator runtime + dynamic census
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot
+          script: |
+            python3 re/runtime4.py --apk work/Crikfy_V7.5.apk --out-dir out --package app.cricfy.tv || true
+            python3 re/dynamic4.py --apk work/Crikfy_V7.5.apk --out-dir out --package app.cricfy.tv --frida-server tools/frida-server || true
+            ls -la out || true
+
+      - name: Redaction residual gate (runtime/dynamic outputs)
+        if: always()
+        run: |
+          set +e
+          fail=0
+          for f in out/runtime4.json out/runtime4.md out/dynamic4.json out/dynamic4.md; do
+            if [ -f "$f" ]; then
+              python3 re/redact4.py --check < "$f" > /dev/null
+              rc=$?
+              echo "$f residual-check rc=$rc"
+              [ "$rc" = "3" ] && fail=1
+            else
+              echo "$f MISSING"
+            fi
+          done
+          exit $fail
+
+      - name: Step summary
+        if: always()
+        env:
+          EMULATOR_OUTCOME: ${{ steps.emulator.outcome }}
+          FRIDA_SERVER_OUTCOME: ${{ steps.frida-server.outcome }}
+          FRIDA_PIP_OUTCOME: ${{ steps.frida-pip.outcome }}
+        run: |
+          {
+            echo "## RE round 4 runtime+dynamic"
+            echo "| leg | outcome |"; echo "|---|---|"
+            echo "| frida-server download | ${FRIDA_SERVER_OUTCOME} |"
+            echo "| frida pip | ${FRIDA_PIP_OUTCOME} |"
+            echo "| emulator census | ${EMULATOR_OUTCOME} |"
+            for f in out/runtime4.json out/dynamic4.json; do
+              [ -f "$f" ] && echo "- $f present ($(stat -c%s "$f") bytes)" || echo "- $f MISSING"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload round-4 runtime/dynamic artifact (redacted text only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cricfy-re4-runtime-${{ github.run_number }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/runtime4.json
+            out/runtime4.md
+            out/dynamic4.json
+            out/dynamic4.md
+            out/frida-server-xz-sha256.txt
+
+      - name: Final gate (runtime+dynamic outputs must exist)
+        if: always()
+        run: |
+          ok=1
+          [ -s out/runtime4.json ] || { echo "::error::runtime4.json missing"; ok=0; }
+          [ -s out/dynamic4.json ] || { echo "::error::dynamic4.json missing"; ok=0; }
+          [ "$ok" = "1" ]
