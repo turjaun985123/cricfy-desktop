@@ -1,57 +1,877 @@
 # Cricfy TV APK — Reverse Engineering Report
 
-Status: **awaiting first CI evidence run** (`.github/workflows/re.yml`).
-Every claim below will be filled from CI artifacts only, separated
-into Observed / Inferred / Unknown. No local RE was performed.
+Status: **filled from CI evidence run 49985227156 (GREEN)** — REA
+`rea-agents@7.2.0` Android route plus a direct JADX decompile and a
+scripted census, all on GitHub Actions. No local RE was performed; the
+APK was never executed. Every claim below is separated into Observed /
+Inferred / Unknown and tied to an evidence file or class.
 
-## Target identity (verified before RE)
+Redaction boundary: no stream URLs, API keys, tokens, Remote Config
+values that are endpoints/secrets, or DRM-bypass details appear in this
+report. Hosts are shapes only (`scheme://host/first-segment` at most,
+usually host only). Config key *names* are reported; values are not.
 
-- Source: https://cricfytvap.com.co/app/Crikfy_V7.5.apk
-  (download-page button href; no redirect/ad observed)
-- File: `Crikfy_V7.5.apk`, 20,168,036 bytes
+Evidence bundle (`cricfy-re-2/`):
+
+- `census.md` / `census.json` — zip inventory, manifest summary, host
+  shapes, SDK fingerprints, signing (apksigner).
+- `manifest-redacted.xml` — decoded manifest, meta-data values redacted.
+- `rea/` — `rea-status.json`, `mcp-call-*.json`, `cli-try-*.txt`,
+  `jadx.log`, `jadx.exit.txt`, doctor output.
+- `app-src-redacted/app/cricfy/tv/**` — the 19 decompiled
+  `app.cricfy.*` classes (secrets already redacted by the CI pipeline;
+  two redaction points broke Java syntax, noted where relevant).
+
+## Target identity and provenance
+
+- File: `Crikfy_V7.5.apk` (note spelling: file says "Crikfy", package
+  says `app.cricfy.tv`), 20,168,036 bytes.
 - SHA-256: `43293f09dcd1a7090b9469305f90b46944fffaf440329c1b9e7876698b31b8ba`
-  (exact match with the site's published table)
-- Version 7.5 (build 54), package `app.cricfy.tv`, minSdk 23,
-  targetSdk 36, Android TV launcher entry (per site table; to be
-  confirmed from the manifest in CI evidence)
-- Site describes it as a third-party aggregator listing outside
-  streams; not on Google Play; site is not the developer.
+  — identical in `census.json`, every REA evidence record
+  (`subject.identity.sha256`), and the download site's published table.
+- Source: `https://cricfytvap.com.co/app/Crikfy_V7.5.apk`
+  (download-page button href; no redirect/ad observed). The site
+  describes it as a third-party aggregator listing outside streams,
+  not on Google Play, and states the site is not the developer.
+- Package `app.cricfy.tv`, versionName `7.5`, versionCode `54`,
+  minSdk 23, targetSdk 36, compileSdk 37 (`manifest-redacted.xml`,
+  census manifest section, REA `inspect_android_package` summary —
+  all three agree).
+- Application class `app.cricfy.tv.app.ProApplication`; label
+  `@string/app_name`; banner and icon both `@mipmap/ic_launcher`
+  (Android TV banner reuses the launcher icon).
 
-## Method
+### CI evidence chain
 
-REA (`rea-agents@7.2.0`) Android route
-(`inspect_android_package`, `inspect_apk_signature`,
-`search_android_classes`, class/method inspection) with the
-doctor-prescribed jadx-headless-mcp JAR on Temurin JDK 21, plus a
-direct JADX decompile and a scripted census — all on GitHub Actions.
-Evidence: CI artifacts (census JSON/MD, REA evidence JSON, app-package
-decompiled subset). The APK and wholesale decompiled tree are not
-committed.
+- REA 7.2.0 (`rea/rea-version.txt`, `cli-version.txt`). MCP server
+  initialised, 288 tools listed (`rea/rea-status.json`).
+- MCP calls that succeeded (`ok: true` in `rea-status.json`):
+  `inspect_android_package`, `inspect_apk_signature`,
+  `search_android_classes` (query `app.cricfy` → exactly the 19
+  classes below, coverage "complete",
+  `rea/cli-try-search-android-classes.txt`). The same three succeeded
+  via CLI (`inspect-android-package`, `inspect-apk-signature`,
+  `search-android-classes`, exit 0); the underscore spellings are not
+  CLI commands (exit 1).
+- MCP calls that failed on argument filling, not on the target:
+  `open_binary` (snapshot path was filled with the APK path; REA
+  rejected it as non-JSON evidence) and `inspect_artifact`
+  (`artifact_limits` expected an object, got a string). Inventory
+  coverage therefore comes from the census, not from those two calls.
+- JADX decompiled the whole APK: 6,307 classes, 451 packages, 1,064
+  resources (REA bridge `loaded` record; census sources section).
+  `rea/jadx.exit.txt` records exit code **3** — JADX finished with
+  decompilation errors in some classes, so individual method bodies
+  (especially in `defpackage`) may be incomplete or reconstructed.
+  `rea doctor` also exited 1 (`doctor-jadx.exit.txt`). Neither
+  invalidates the inventory, but both cap confidence in fine detail.
+- REA's own limitation, recorded in its output: "Static decompiler
+  observations do not establish runtime behavior; the APK is never
+  executed." That applies to this whole report.
+
+## Architecture overview
+
+Observed shape: a thin, mostly unobfuscated app shell (19 classes,
+~6,100 lines excluding the generated `R.java`) over a large obfuscated
+core. All real feature logic — fragments, adapters, networking, config,
+ad mediation glue — lives in `defpackage` (4,272 classes), which R8
+flattened and renamed. The app classes are activities, one service,
+two utils and five custom views; they delegate almost everything to
+`defpackage` types (`y20` app/config singleton, `nr1` config accessor,
+`q11` guard/crypto constants, `mk`, `hw2` ad gate, `wd2` source
+descriptor, `xe3` media-source factory, `wj0` player). Any claim about
+*how* data is fetched is therefore necessarily partial: the call sites
+are visible, the implementations are not in the evidence subset.
+
+Two shells share the same fragments: `MainActivity` (phone/tablet) and
+`TvActivity` (Android TV), chosen at splash by UI-mode/leanback
+detection. Playback is Media3 ExoPlayer in `PlayerActivity`, with a
+separate overlay-window player service (`FloatingPlayer`) and system
+picture-in-picture. Monetisation is layered: Mintegral SDK, AdMaven,
+a startup ad fragment, and a "support ad" flow that trades an ad view
+for an ad-free window. Content (events/channels/sources) is not in the
+APK as readable data; it arrives through a signed/encrypted remote
+config channel (see Data plane).
 
 ## Observed
 
-_(filled from CI evidence)_
-
 ### Package, signing, manifest
+
+Manifest (`manifest-redacted.xml`, census): 14 activities, 7 services,
+3 receivers, 3 providers, 0 activity-aliases; no http/https deep
+links. Only three components are exported: `SplashActivity`
+(LAUNCHER + LEANBACK_LAUNCHER), `ExternalPlaybackActivity` (VIEW,
+see Player), and AndroidX `ProfileInstallReceiver`.
+
+Application flags: `allowBackup=false`, `usesCleartextTraffic=true`,
+`largeHeap=true`, `supportsRtl=true`, `extractNativeLibs=true`,
+`dataExtractionRules=@xml/data_extraction_rules`.
+Features (all `required=false`): `android.software.leanback`,
+`android.hardware.touchscreen`, `android.hardware.wifi` — one APK for
+phone and TV. `<queries>` declares Custom Tabs service and VIEW
+http/https visibility (browser/support-link handling).
+
+App-owned components:
+
+| Component | Exported | Notes |
+|---|---|---|
+| `SplashActivity` | yes | launcher + leanback launcher, `SplashEntryTheme` |
+| `MainActivity` | no | singleTask |
+| `TvActivity` | no | singleTask, `TvTheme` |
+| `PlayerActivity` | no | singleTask, `supportsPictureInPicture=true`, exclude/auto-remove from recents, resizeable |
+| `ExternalPlaybackActivity` | yes | VIEW http/https/rtsp/rtspt/file/content, `video/*`, `application/x-mpegurl`, `application/vnd.apple.mpegurl`; noHistory |
+| `WebActivity` | no | in-app WebView |
+| `SupportActivity` | no | support-ad gate screen |
+| `SupportBrowserActivity` | no | Custom-Tab/external-browser support link |
+| `LandscapeActivity` | no | trampoline → `PlayerActivity` fullscreen |
+| `FloatingPlayer` service | no | `foregroundServiceType=mediaPlayback` |
+| `FileProvider` | no | authority `app.cricfy.tv.provider`, `@xml/provider_paths` |
+
+The remaining components belong to Firebase (init provider, component
+discovery, sessions), Google measurement/datatransport, AndroidX
+startup/profileinstaller, and Mintegral (4 activities:
+reward-video ×2, common, loading).
+
+Meta-data names (values redacted in evidence): `com.admaven.ads.APP_ID`,
+`google_analytics_adid_collection_enabled`,
+`google_analytics_default_allow_ad_personalization_signals`,
+`com.google.android.gms.version`, Firebase component registrars
+(analytics connector, crashlytics, installations, sessions,
+datatransport), AndroidX startup initializers (emoji2, lifecycle,
+profileinstaller), `FILE_PROVIDER_PATHS`. Notably **no**
+`com.google.android.gms.ads.APPLICATION_ID` (AdMob app id) meta-data.
+
+Permissions (10): `INTERNET`, `ACCESS_NETWORK_STATE`,
+`ACCESS_WIFI_STATE`, `POST_NOTIFICATIONS`, `REQUEST_INSTALL_PACKAGES`,
+`SYSTEM_ALERT_WINDOW`, `FOREGROUND_SERVICE`,
+`FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `WAKE_LOCK`, and the signature
+permission `app.cricfy.tv.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`.
+No location, contacts, storage, camera, microphone, or phone-state
+permission. `SYSTEM_ALERT_WINDOW` + `REQUEST_INSTALL_PACKAGES` are the
+two high-trust asks (overlay player; self-update).
+
+Signing (census apksigner + REA `inspect_apk_signature`, agreeing):
+APK signing block present; v1 (JAR, `META-INF/CRICFY_C.SF/.RSA`), v2
+and v3 schemes all present, one signer. Certificate is self-signed
+(subject = issuer): `C=GB, ST=Manchester, L=Manchester, O=Mobile Apps,
+OU=DevCompany Inc, CN=Alex Developer`; SHA-256 fingerprint
+`42d56eca078d4521a1920a61e14a81fd674f91f2c55c53b42d3924c26e3f3835`;
+RSA; validity 2026-05-02 → 2053-09-17 (REA record). This is a
+developer key, not a Play App Signing key — consistent with
+sideload-only distribution and the in-app updater.
+
 ### Code census (dex, classes, packages, obfuscation)
+
+Zip inventory (census): 1,064 entries; 26,590,742 B uncompressed,
+20,033,658 B compressed. One dex: `classes.dex` 9,054,832 B
+(4,282,070 B compressed). `res/` 1,003 files; `assets/` 22 files,
+10,580,819 B; `lib/` 8; `kotlin/` 8 (Kotlin builtins metadata —
+Kotlin is in the build); `META-INF/` 3. `resources.arsc` 1,299,924 B.
+
+Decompiled: 6,307 classes in 451 packages. Top packages (3 segments):
+
+| package | classes | what it is |
+|---|---:|---|
+| `defpackage` | 4,272 | R8-flattened app + library code |
+| `com.mbridge.msdk` | 1,795 | Mintegral ad SDK (unobfuscated) |
+| `com.google.android` | 60 | GMS measurement/datatransport remnants |
+| `org.chromium.support_lib_boundary` | 32 | WebView boundary interfaces |
+| `androidx.fragment.app` | 27 | fragments |
+| `androidx.appcompat.widget` | 22 | AppCompat |
+| `app.cricfy.tv` | 19 | the app shell (below) |
+| `com.google.firebase` | 15 | Firebase core/analytics/crashlytics stubs |
+| `androidx.media3.*` | 11 | Media3 UI/exoplayer shells; impl in defpackage |
+
+The 19 app classes: `R` (4,486 lines, generated), 9 activities
+(`Splash`, `Main`, `Tv`, `Player`, `ExternalPlayback`, `Landscape`,
+`Web`, `Support`, `SupportBrowser`), `ProApplication`,
+`FloatingPlayer` service (777 lines), `utils/a` (538, crypto/integrity),
+`utils/DataStoreBridge` (53, native bridge), and 5 views
+(`CricfyBottomBar`, `CricfyCircleImageView`, `EventsRefreshLayout`,
+`HeightWrappingViewPager`, `Utf8SafeTextView`). Largest:
+`PlayerActivity` 1,589 lines, `TvActivity` 747, `WebActivity` 447,
+`SupportActivity` 399, `MainActivity` 397, `SplashActivity` 360.
+
+Obfuscation: 1,912 of 6,307 class names are ≤2 chars (30.3% overall),
+but only 2 of 19 in the app package (10.5% — `utils/a` and `R`).
+R8 renamed/flattened everything it could (app logic + AndroidX +
+Media3 + Firebase impls into `defpackage`) while manifest-referenced
+app classes and the Mintegral SDK kept their names. Resource *file*
+names are also obfuscated: `res/` entries are short random names
+(`res/DJ.mp4`, `res/px.ttf`, `res/sR.xml`, `res/5g.json`, …) while
+resource *IDs* in `R.java` remain meaningful (`R.layout.activity_player`,
+`R.id.events_fragment_container`, …). String constants in app code are
+plaintext (UI text, config key names, preference keys); sensitive
+strings are instead embedded encrypted in `defpackage` (see Data
+plane). Every app class header carries the same R8 map id.
+
+`R.java` is itself evidence: 157 layouts, 3 menus, 297 strings,
+1,092 ids. App-owned layout names include `activity_splash/main/tv/
+player/web/support`, `fragment_event/channel/category/favourites/
+playlist/more/update/ad`, `item_event/event_home/channel/category/
+banner/link/playlist/player_related`, `dialog_add_playlist`,
+`dialog_links`, `dialog_video_set`, `dialog_floating_player`,
+`dialog_edge_policy_notice`, `dialog_error`, `layout_floating_player`,
+`layout_event_home`, `layout_swipe_gesture`, `message_banner`,
+`player_controller`, `track_selection_dialog`. Arrays: `drm_types`,
+`exo_controls_playback_speeds`, `multi_floatings`. Raw resources:
+`edge_policy_wait`, `live`, `loading_anim`. Fonts: `alata`,
+`roboto_medium_numbers` (plus `res/px.ttf`, 348,308 B, name-obfuscated).
+
 ### Native libraries
+
+8 `.so` files: two libraries × 4 ABIs (arm64-v8a, armeabi-v7a, x86,
+x86_64), all small (4.4–8.6 KB):
+
+- `libdatastore_shared_counter.so` — genuine AndroidX DataStore
+  native counter; exports the four
+  `Java_androidx_datastore_core_NativeSharedCounter_*` JNI symbols.
+- `libdatastore_profile.so` — **not** AndroidX despite the name. Its
+  only export is `JNI_OnLoad` (methods registered dynamically), and
+  the app class `DataStoreBridge` loads it by that name and declares
+  three native methods: one returning a 24-byte array, one returning
+  an int that must equal a hard-coded magic value, and one verifying
+  `(byte[] certDigest, String packageName, "7.5", 54)`. Failure at
+  any point throws `SecurityException`. In other words the app's
+  anti-tamper/crypto seed library is disguised under a DataStore
+  filename, and `utils/a.m()` additionally SHA-256-hashes the
+  installed `.so`, every `lib/<abi>/libdatastore_profile.so` entry in
+  the APK, `classes*.dex` and `resources.arsc` against embedded
+  expected digests (in `defpackage`). Whether AndroidX DataStore
+  itself is actually used for storage cannot be told from the app
+  subset; the shared-counter lib may be a genuine dependency or
+  cover. No other native code: no FFmpeg, no Widevine CDM of its own,
+  no ad-SDK `.so`.
+
 ### Assets and resources
-### Network surface (hosts by shape, secrets redacted)
+
+22 assets, 10,580,819 B — over half the APK's uncompressed size is
+two files:
+
+- `assets/.profile/size-padding.dat` — 5,242,880 B (exactly 5 MiB).
+  Name and exact size say padding (APK size inflation), alongside a
+  137 B `assets/.profile/cache.dat`. Binary-string scan found no URLs
+  in it.
+- `assets/dataf` — 5,029,775 B, no extension. No app class references
+  the string `dataf`, and the census binary-string scan of it found
+  no hosts. Contents unknown (see Unknown): candidates are an
+  encrypted/obfuscated data blob read from `defpackage`, decoy
+  padding, or both. It is *not* readable channel data as shipped.
+- Mintegral assets: `assets/template/**` ad templates (video202,
+  video904, ec404, big201, ecPlayable, customWebview),
+  `mbridge_download_dialog_view.xml`, `rv_binddatas.xml`,
+  `template/metadata.json` (source of the `local.com` host shape —
+  an SDK template placeholder, not an app backend).
+- `assets/PublicSuffixDatabase.list` (132,737 B) — OkHttp public
+  suffix list, so OkHttp is in the dependency graph (census marker
+  files are inside Mintegral's bundled copy; app-side HTTP stack is
+  in `defpackage`, unproven either way).
+- `assets/dexopt/baseline.prof/.profm` — baseline profile.
+- `res/DJ.mp4` — 2,581,249 B video in resources (name-obfuscated;
+  plausibly the splash/loading animation — `R.raw.loading_anim` and
+  splash `anim_splash` view exist; exact mapping unproven).
+- `res/5g.json` (166,490 B) and `res/sR.xml` (174,568 B) — large
+  name-obfuscated resources; a Lottie marker class exists
+  (`com.airbnb.lottie`, 1 class) so the JSON is plausibly a Lottie
+  animation. Unproven.
+
+### Screens, flows, navigation
+
+Entry: `SplashActivity` shows version text ("Version: 7.5"), an
+animation area, an offline panel (`ly_offline` with Wi-Fi settings,
+mobile-data settings and refresh buttons) and an `update_container`.
+On create it starts a background init task (`defpackage` `jb2` via
+executor `eb.a`) if online (`y20.p(this)`), else shows the offline
+panel. When init completes it routes by form factor: TV detection is
+`UiModeManager` current mode == 4 (television) OR leanback feature OR
+`com.google.android.tv` feature; result cached in SharedPreferences
+`DataPreferences/is_tv`. TV → `TvActivity`, else `MainActivity`.
+
+Phone shell (`MainActivity`, 397 lines): Material toolbar (menu icon,
+title, search action view with hint "Search"), navigation drawer, and
+custom bottom bar (`CricfyBottomBar`: menu-inflated icon+label items,
+label visible only on the selected item, selected-item background
+drawable). Three bottom tabs, each a lazily created fragment kept in
+its own container and shown/hidden, never recreated:
+
+1. Events (default) — `defpackage.ii0`, container
+   `events_fragment_container`, toolbar title = app name.
+2. Sports — `defpackage.rr` with argument `mode="sports"`, title
+   "Sports".
+3. Categories — `defpackage.aq`, title "Categories".
+
+Two overlay screens replace the tab content (back-arrow toolbar):
+Favourites (`defpackage.ll0`, title "Favourites") and Playlists/IPTV
+(`defpackage.gr1`, title "Playlists/IPTV"). Tapping a category opens
+the channels overlay: same `rr` fragment with `mode="category"` and
+the category JSON as argument, title from the category's
+`name`/`title`. Search text is forwarded to whichever fragment is
+visible if it implements the search interface (`defpackage.v91`);
+tab, overlay mode, category JSON and search query survive rotation
+via saved instance state. The drawer (`menu_nav`, populated by
+`defpackage.e63`) — item ids in `R.java` indicate: home, sports,
+categories, favourites, playlists, notifications (`noti`,
+`noti_fragment_container`, `delete_all_noti`), telegram, share,
+email, update, exit, plus a header with brand/tagline and a live
+signal drawable. Drawer item handling itself is in `defpackage`
+(`r91` listener), so exact destinations beyond Favourites/Playlists
+are inferred from ids, not observed in app code. A `fragment_more`
+layout also exists.
+
+TV shell (`TvActivity`, 747 lines — half of it JADX-duplicated
+anonymous click listeners): same fragments and overlays, but four
+top buttons (Events, Sports, Categories, Favourites — favourites is
+a first-class tab here), drawer, refresh button (re-runs current
+fragment refresh), and a toggleable search field. Focus-change
+listeners on the tab buttons for D-pad navigation. Playlists/IPTV is
+an overlay as on phone. Both shells show the startup ad (below) once
+per process and call `utils/a.h()` (delayed decoded-string action,
+see Data plane).
+
+Events screen shape (from `R.java` strings/ids + `EventsRefreshLayout`
+pull-to-refresh wrapper): filter chips All / Live / Today / Tomorrow /
+Upcoming / Recent (`chipAll/Live/Today/Tomorrow/Upcoming/Recent`,
+strings `events_filter_*`), status/empty/loading states per filter,
+event cards with team A/B names and flags, event-type icon row
+(`event_type_rv`), category image, live badge/animation
+(`live_anim_view`, `R.raw.live`), "hot" label, cricket/football score
+fields (`cric_score`, `foot_score`). Sport/competition icon set in
+drawables: cricket, football, Premier League, LaLiga, Serie A,
+Bundesliga (+2), UCL, UEFA World Cup qualifiers, Copa del Rey,
+Championship, Ligue 1, Süper Lig, MLS/USL, King's Cup, DAZN live,
+basketball, baseball, tennis, golf, hockey, ice hockey, rugby,
+boxing, MMA, WWE, darts, F1, motorsport, netball, Aussie rules,
+American football, handball, PUBG. This is a multi-sport events
+aggregator, cricket-branded.
+
+Channels/categories: category cards with image + item count
+(`cat_image`, `cat_name`, `cat_item_count`); channel items with logo
+(`channel_img`, circle-cropped via `CricfyCircleImageView`) and label;
+loading/unavailable/no-match strings. Favourites: `fragment_favourites`,
+`item_channel`-style rows (exact layout reuse unproven).
+
+Playlists/IPTV (`fragment_playlist`, `dialog_add_playlist`): add
+playlist from URL or file (`add_playlist_from_url`,
+`pick_playlist_file`), playlist name, and — from ids/strings —
+Xtream Codes login fields (`username_input`, `password_input`,
+`path_input`, `xtream_connection_title/message`, `xtream_use_http/
+https`) plus per-stream advanced fields: `stream_url`, `title_input`,
+`ua_input` (User-Agent), `ref_input` (Referer), `origin_input`,
+`licence_input` + `drm_type`/`drm_types` array. So user playlists
+support M3U URL/file, Xtream, and manually entered streams with
+custom headers and DRM licence fields. Parsing/storage is in
+`defpackage`; formats beyond these field names are unproven.
+
+Notifications: a notifications screen exists (`noti_fragment_container`,
+`noti_card`, `delete_all_noti`, `fragment_more`?) and
+`POST_NOTIFICATIONS` is requested. No Firebase Messaging service or
+receiver is in the manifest — there is **no FCM**. Notifications are
+therefore local/in-app (config-driven announcements are the plausible
+source; `message_banner` layout and player `message_txt` exist), or
+posted by `defpackage` code. The only notification actually observed
+in app code is the floating player's foreground-service notification.
+
+### Data plane (where channel/event data comes from)
+
+No app backend host appears anywhere in the evidence. Census host
+shapes from decompiled sources (20 hosts) and from binary strings
+(dex/assets/.so) are exclusively: Google/Firebase
+(`firebase.google.com`, `app-measurement.com`,
+`firebaseinstallations.googleapis.com`,
+`firebase-settings.crashlytics.com`, `play.google.com`,
+`www.googleadservices.com`, `pagead2.googlesyndication.com`,
+`issuetracker.google.com`, `goo.gl`, `g.co`, `google.com`),
+ad SDK (`publishers.ad-maven.com`, `local.com` template placeholder),
+spec/namespace URIs (`dashif.org`, `whatwg.org`, `aomedia.org`,
+`developer.apple.com`), toolchain/issue URLs
+(`android.googlesource.com`, `youtrack.jetbrains.com`), a placeholder
+(`default.url`), and `gist.github.com` ×2 — whose only example source
+is `com.mbridge.msdk.setting.util.b`, i.e. **inside the Mintegral
+SDK**, not app code. The gist is not the app's data source as far as
+static evidence shows; no app class references gist, Retrofit,
+OkHttp, or `HttpURLConnection` by name.
+
+What app code *does* reference is a config object: `y20.n(context).p`
+of type `defpackage.nr1`, holding two JSON documents (fields reached
+as `nr1.b.b.a` and `nr1.c.b.b` — plausibly remote-fetched vs bundled/
+cached) plus a SharedPreferences handle. Observed accessors and key
+names (values never in evidence):
+
+- `update_download_url`, `update_auto_download` (Splash update flow)
+- `start_ad`, `start_ad_action` (startup ad; value passed through
+  `defpackage.uv2.u()` decoder before use)
+- `message`, `message_url` (player banner text + click target)
+- `support_ad_enabled`, `support_wait_seconds` /
+  `supportWaitSeconds` (support-ad gate; default 12 s)
+- plus method-only gates whose keys are inside `defpackage`:
+  ad-free window checks, edge-policy checks, support URL and
+  interval getters (`nr1.x()`, `nr1.y()`).
+
+Firebase Remote Config is present in the build (census fingerprint:
+one marker class in `defpackage`; `RemoteConfig`/`remoteConfig`
+marker files = 2) but no app class touches it directly — if used, it
+is behind `nr1`. Equally, `nr1` could fetch a JSON document from an
+endpoint whose URL is embedded encrypted (below) and merely coexist
+with Remote Config. Static evidence cannot distinguish these; what
+it proves is the *shape*: server-driven key/value config, fetched at
+splash (background init before routing; offline panel if no network),
+driving update URL, ads, messages and gates.
+
+Payload protection (`utils/a`, 538 lines — the most revealing class):
+
+- `a.c(context, string)`: if the payload is a JSON object with
+  `signature` and `data` fields, it verifies an RSA
+  `SHA256withRSA` signature over `data` against an embedded RSA
+  public key (`a.o()`; key material not reproduced here), then
+  decodes `data` with `a.g()`. A JSON array passes through as-is; any
+  other string goes through `a.g()` directly. Bad signature →
+  `SecurityException`.
+- `a.g()`: layered obfuscation decode — Base64, pairwise char swap,
+  full reversal, a fixed marker-suffix check (logged as "V2 marker
+  not found" on failure), Base64, AES/CBC/PKCS5 decrypt with fixed
+  16-byte key and IV literals (values not reproduced), swap/reverse
+  again, Base64 cleanup and decode. This is obfuscation-grade, not
+  secrecy-grade: anyone with the APK has the key.
+- `a.e()`: decodes embedded strings split as two interleaved byte
+  arrays held in `defpackage` (`q11`, `om2`): de-interleave,
+  affine-permute seeded by the native magic int, rotate/XOR against
+  a SHA-256 "entry" digest, GZIP-decompress. `a.h()` uses it at
+  startup (Main/Tv `onCreate`) to decode a 58-byte entry and post it
+  to the main thread after ~5 s — purpose unknown (toast/notice is
+  the plausible shape; the runnable is in `defpackage`).
+- Key derivation is bound to identity: `a.l()` derives a "url-key"
+  and `a.a()` a "cert-proof" via SHA-256 over (signing-cert digest,
+  label, package name, `"7.5"`, `54`, obfuscated constants, and the
+  24-byte native seed from `DataStoreBridge.a()`). `a.f()/n()`
+  verify every signing certificate against an embedded expected
+  proof and the native verifier before any of this runs. Re-signing
+  or repackaging the APK breaks the data channel by design.
+- `a.m()`: integrity self-check — hashes installed
+  `libdatastore_profile.so`, its APK entries for all 4 ABIs,
+  `classes*.dex` and `resources.arsc` against embedded digests.
+
+So the data plane, as far as static RE proves: endpoints and payloads
+are encrypted/obfuscated at rest, config is fetched at splash,
+catalogue payloads (events/channels/sources) are expected as signed
+JSON envelopes or encoded strings decoded by `a.c()/a.g()`, and the
+whole channel is pinned to the original signing certificate, version
+7.5/54, and the native seed. The actual endpoint host(s), the
+catalogue schema beyond what the player consumes (below), and whether
+Firebase Remote Config or a custom fetch carries it are **unknown**
+from this evidence. `assets/dataf` (5 MB) fits the same pattern —
+opaque blob, no readable strings, no app-class reference — but its
+role (offline catalogue cache? decoy? key material?) is unproven.
+
+Intent/data contracts between screens (observed extras):
+
+- Player/floating/landscape: `sources_json` (JSON array of source
+  objects), `event_row_json` (event object), `source_index`,
+  `title`, `event_key`, `related_context_json`, `start_fullscreen`,
+  `count_external_ad_after_start`; legacy alternates `links` +
+  `position`. Source objects carry at least `name`, `link`, `loop`
+  (player reads these directly); event objects carry `eventName`,
+  `links`, and a `source_chooser` sub-object with `current_key`
+  (related-content context).
+- Web: `url`, `title`, `is_support_ad`, `wait_seconds`/`seconds`;
+  result extras `support_completed`, `support_closed_early`.
+- Support: `app.cricfy.tv.extra.NEW_SUPPORT_ATTEMPT`,
+  `.SUPPORT_COMPLETED`, `.SUPPORT_LINK_FALLBACK`.
+- Fragment arguments: `mode` (`sports`/`category`), `category`
+  (JSON), `current_event_key`, `related_context_json`,
+  `arg_ad`/`arg_action` (startup ad).
+
+Storage observed in app code: SharedPreferences file
+`DataPreferences` with keys `is_tv` (bool), `video_setting` (bool —
+caps video track selection, see Player), `floatings` (int — max
+simultaneous floating windows, default 1); a second preferences
+handle inside `nr1` with `support_ad_clicked` (bool). Favourites,
+playlists, notification inbox and config cache storage are in
+`defpackage` — mechanism (prefs vs DataStore vs files) unknown.
+`allowBackup=false` and data-extraction rules are set, so none of it
+is cloud-backed-up by default.
+
 ### Player stack
+
+Engine: AndroidX Media3 ExoPlayer. `PlayerActivity` and
+`FloatingPlayer` both use `androidx.media3.ui.PlayerView`; the player
+instance, track selector and media-source factory are `defpackage`
+types (`wj0`, `ba0`, `xe3`), consistent with R8 flattening Media3
+impls. Census markers confirm HLS, DASH, RTSP and SmoothStreaming
+media-source factories plus `PlayerView`, `DefaultTimeBar`,
+`SubtitleView`, `AspectRatioFrameLayout` in the build. Constants
+borrowed from Mintegral's bundled ExoPlayer2
+(`com.mbridge.msdk.playercommon.exoplayer2.*` — `C.TIME_UNSET`,
+`DefaultLoadControl`, `AdaptiveTrackSelection`, `TtmlNode`) appear in
+app code; that is R8 constant/class sharing with the ad SDK's player,
+not a second app player. `TtmlNode.ANONYMOUS_REGION_ID` (empty
+string) is used as the app's empty-string constant throughout —
+a fingerprint of aggressive R8 string/constant deduplication.
+
+Source handling: each source JSON object becomes a `defpackage.wd2`
+descriptor. Two paths: directly playable (`wd2.l(url)` scheme check →
+build player via `xe3.n()/xe3.o()` media source) or needing async
+resolution (`wd2.n()` true → `defpackage.de2.x()` resolver with
+cancellable handle, result then played). What the resolver does —
+redirect following, header injection, page extraction, DRM licence
+fetch — is inside `defpackage` and **unknown**; its existence proves
+some sources are not plain stream URLs. Scheme allowlist in app code:
+http, https, rtsp, rtspt, file, content. Cleartext http is permitted
+app-wide (`usesCleartextTraffic=true`).
+
+Features observed in `PlayerActivity` (1,589 lines):
+
+- Multiple sources per event/channel as selectable "Link N" chips
+  (name from source `name`), in a horizontal strip under the player
+  (portrait) or inside the controller (fullscreen/landscape), plus a
+  `dialog_links` list dialog with logo/quality badge/subtitle rows
+  (`link_context_logo`, `link_quality_badge`, `link_subtitle`).
+- Automatic source failover: on playback error, advance to the next
+  source (wrapping), at most `sources-1` times, with the counter
+  reset after 30 s of successful playback; a 9 s/30 s watchdog
+  (`h0()`) also triggers failover checks. Same logic in the floating
+  player. Error UI offers Retry and Choose Source (when >1 source).
+- Custom controls: back, settings, mute/unmute, lock/unlock controls,
+  resize/adjust, fullscreen toggle, PiP button, play/pause, related
+  button; controller auto-hide 5 s; keep-screen-on while playing.
+  Resize modes from strings: fit / stretch / zoom
+  (`player_resize_*`, `mode_fit`/`mode_fill` drawables, adjust
+  width/height ids). Track-selection dialog layouts exist
+  (`track_selection_dialog`, audio/video tabs, `exo_track_*` strings)
+  and a playback-speed array — quality/audio/subtitle selection is
+  the standard Media3 settings surface; exact wiring is in
+  `defpackage` (`dp1` click handler, `p10` controller binder).
+- `video_setting` preference caps track selection: in the floating
+  player it sets max video size 1279×719 with size-cap enforcement;
+  in `PlayerActivity` it is passed to the track-selector builder
+  (`xv.j0`) together with two ints (plausibly width/height caps).
+  A `dialog_video_set` layout and `force_low` id suggest a
+  "force low quality" setting. Default off.
+- Fullscreen: height-expand + sensor-landscape orientation handling
+  (orientation listener on phones <600 dp), immersive system bars,
+  display-cutout mode, insets handling split at API 35. Inline
+  (portrait) player height is a fixed dimen (`_170sdp`).
+- PiP: `supportsPictureInPicture=true`; 16:9 aspect; auto-enters on
+  user-leave-hint while playing/buffering; controller hidden in PiP.
+- MediaSession `CricfyPlayer` with title metadata and play/pause/stop
+  actions (518) — lock-screen/Bluetooth controls; no media
+  notification observed for the main player.
+- Related content below the player (`lh1` fragment: related channels
+  / related events, loading/empty states, popup variant
+  `popup_player_related`), keyed by `event_key` +
+  `related_context_json`.
+- Config message banner (`message_txt`, marquee via
+  `Utf8SafeTextView` selected-state) with optional click-through URL
+  from config `message`/`message_url`.
+- Edge-policy wait: a special event key (`__edge_policy_wait__`)
+  swaps in a locally generated source list (`mk.g()`) and shows
+  "Channel not available!" on failure; `dialog_edge_policy_notice`,
+  `R.raw.edge_policy_wait`, countdown/progress-segment ids and
+  `edge_policy_*` strings indicate a timed notice interstitial
+  before some content. Mechanism/purpose beyond that is unknown.
+- Loop flag per source (`loop` in source JSON → repeat-one).
+- Position/play-state save-and-restore across stop/start and
+  configuration change; generation counters guard async callbacks.
+
+External playback: `ExternalPlaybackActivity` is exported for VIEW
+intents (`video/*`, mpegurl MIME types; http/https/rtsp/rtspt/file/
+content schemes) — the app registers itself as a system video
+player. It validates the scheme, then hands URI + MIME type +
+grant-read flag to a background task (`defpackage.rk0`); the
+resulting flow (presumably into `PlayerActivity`, possibly via the
+ad gate — `count_external_ad_after_start` exists) is in `defpackage`.
+`LandscapeActivity` is a trampoline that forwards the standard
+player extras with `start_fullscreen=true`, or toasts "No stream to
+play."
+
+Floating player (`FloatingPlayer` service, 777 lines): foreground
+service (mediaPlayback type, notification channel
+`floating_player_channel`, id 1001, "Floating Player / Player is
+running in the background") hosting **multiple simultaneous**
+overlay windows (`floatings` preference, `multi_floatings` array,
+`dialog_floating_player`): each 250×160 dp, `TYPE_APPLICATION_OVERLAY`
+(2038) on API 26+, draggable (touch listener), random initial
+position, own ExoPlayer instance, close / expand-to-fullscreen /
+mute / play / pause controls, same source-failover and resolver path
+as the main player, audio-focus request (media usage). Expanding
+reopens `PlayerActivity` with the same extras. Requires overlay
+permission (`Settings.canDrawOverlays` checked; stops itself without
+it). When the window cap is reached, the oldest window is reused for
+the new stream.
+
+DRM: `drm_types` array, `drm_type`/`licence_url` strings and a
+licence input in the playlist dialog prove DRM fields exist in the
+data model (Widevine licence URL shape). No DRM code is visible in
+app classes; licence handling, if any, is in `defpackage`/`xe3`.
+No bypass detail is present in the evidence and none is reported.
+
+Headers/referer: the playlist form's UA/Referer/Origin inputs prove
+per-source custom headers are supported for user-added streams.
+Whether catalogue sources carry headers (inside `wd2`/resolver) is
+unknown from the subset.
+
 ### Ads / analytics / remote config / update mechanism
+
+Ad stack, layered:
+
+1. **Mintegral** (`com.mbridge.msdk`, 1,795 classes — 28% of the
+   dex): reward video, interstitial/common activities, native
+   templates in assets, its own ExoPlayer2 fork for ad video, its
+   own OkHttp. IronSource revenue-params entity present (mediation
+   reporting shape). This is the dominant SDK by size.
+2. **AdMaven**: `com.admaven.ads.APP_ID` meta-data (value redacted),
+   host shape `publishers.ad-maven.com/api`, marker class in
+   `defpackage`. AdMaven is a pop/push-style network; integration
+   depth beyond the app-id is in `defpackage`.
+3. **AdMob**: census fingerprint is a single marker class in
+   `defpackage` (`googleadservices`/`googlesyndication` host shapes
+   also present); no AdMob app-id meta-data, no `com.google.android.
+   gms.ads` package. Weak evidence — possibly a mediation adapter or
+   dead code. Not proven as a live ad source.
+4. **House/startup ad**: config keys `start_ad` / `start_ad_action`
+   (decoded via `uv2.u()`) shown once per process as a full-screen
+   fragment (`fragment_ad`, `startup_ad` tag) over Main/Tv. Content
+   is server-driven (image/link/action shape); exact format unknown.
+5. **Support ad** (the distinctive flow): `SupportActivity` offers
+   "watch an ad / stay on the page N seconds → ad-free streaming for
+   next H hours" (defaults N=12 s, H from config; strings
+   `support_sdk_*`). Two modes: SDK fullscreen ad via the ad gate
+   (`defpackage.hw2`, placement `"support"`), or fallback link mode
+   opening a config URL in `SupportBrowserActivity` (Custom Tab with
+   share disabled, URL-bar hiding) or `WebActivity`, with a wait
+   timer; closing early shows a non-cancellable error dialog with
+   re-open. Completion sets `support_ad_clicked`, calls
+   `nr1.r()` (starts the ad-free window) and returns to Main/Tv.
+   The same ad gate (`hw2`) wraps player start (placement
+   `"external"`) and Main/Tv resume — i.e. interstitials before
+   playback unless inside the ad-free window. Gate logic, frequency
+   caps and network choice are in `defpackage`.
+6. Banner shapes: `banner_img/banner_web/banner_layout`, `adv/
+   adv_container`, `item_banner`, `videoAdContainer` ids — banner/
+   native placements exist in layouts; assignment unknown.
+
+Analytics/crash: Firebase Analytics (initialised in
+`ProApplication.onCreate`, failures swallowed), Crashlytics,
+Installations, Sessions, datatransport CCT backend;
+`app-measurement.com` host shapes; ad-id collection and ad
+personalisation meta-data present (values redacted, so on/off is
+unknown). `ProApplication` also trims image caches on memory
+pressure (Glide-shaped cache API in `defpackage`; `glide_custom_view_
+target_tag` id confirms Glide).
+
+Update mechanism (`SplashActivity` + `defpackage.zn2` downloader +
+`fragment_update`): config-driven. If config says an update exists
+(version comparison in `defpackage`; census markers `versionCode`
+×13, `.apk` ×3, update-like app class = `SplashActivity`), the splash
+shows an update card (Download → progress MB/% → Install). Download
+URL from config `update_download_url` (http or https, userinfo
+rejected); `update_auto_download` config can start the download
+automatically on resume. Install goes through `FileProvider` URI
+with `ACTION_VIEW` + APK MIME type (or legacy `INSTALL_PACKAGE`),
+after checking `canRequestPackageInstalls()` on API 26+ and
+deep-linking to settings if needed. Before install, a background
+task (`hp1`) runs with the downloaded file and an expected size —
+and `SplashActivity` contains SHA-256 signing-certificate digest
+helpers (`A()`/`x()`), so the updater verifies the downloaded APK's
+signer against the current app's before offering install (exact
+comparison is in `defpackage`). "Update later" string exists, so
+the prompt is dismissible at least sometimes; forced-vs-optional is
+config/`defpackage` territory. This is a full self-update channel
+outside any store, consistent with `REQUEST_INSTALL_PACKAGES`.
+
+Web/support screens: `WebActivity` is a general in-app browser —
+JavaScript on, DOM storage on, multiple windows on, JS-can-open-
+windows on, mixed content **always allowed** (mode 0), hard-coded
+mobile Chrome user-agent (Pixel 3 XL / Chrome 122 shape), popup
+WebView handling, `intent://` links resolved to external apps with
+`browser_fallback_url` support, share-link action, support-ad wait
+timer with early-close result. `SupportBrowserActivity` is the
+external-browser variant (Custom Tabs preferred, share disabled).
+Drawer ids add telegram/email/share destinations (exact targets are
+config/`defpackage`; no telegram host in census shapes, so the link
+is not hard-coded plaintext).
+
 ### Security & privacy surface
+
+- Transport: `usesCleartextTraffic=true` app-wide; WebView mixed
+  content always allowed; update URL may be http. Stream and config
+  traffic can be plaintext by design (typical for this app class,
+  still a real exposure: config/update integrity then rests on the
+  RSA envelope and signer check, which is presumably why they exist).
+- Anti-tamper is unusually thorough for the category: cert pinning
+  of its own data channel, native seed + magic, `.so`/dex/arsc hash
+  self-check, version-bound key derivation, disguised native lib
+  name, encrypted endpoints/strings, resource-name obfuscation.
+  It protects the operator's config/catalogue channel and update
+  path from repackaging, not the user.
+- Crypto weakness: payload decode (`a.g()`) uses fixed key/IV
+  literals in the APK — obfuscation only. The RSA signature on
+  config envelopes is the actual authenticity control (private key
+  server-side, not in evidence).
+- Exported surface is small: splash, external-playback VIEW handler
+  (scheme-allowlisted), profile installer. FileProvider not
+  exported, grant-uri only. Dynamic-receiver permission is
+  signature-level.
+- Permissions are restrained for the category (no location/storage/
+  contacts), but `SYSTEM_ALERT_WINDOW` (overlay over other apps),
+  `REQUEST_INSTALL_PACKAGES` (install arbitrary APKs the config
+  points to), `POST_NOTIFICATIONS`, `WAKE_LOCK` and foreground
+  media service are the trust-relevant ones. A compromised config
+  channel could push an update APK — mitigated by the signer check
+  if it is enforced as the helpers suggest.
+- Privacy: Firebase Analytics + Crashlytics + ad-id meta-data +
+  Mintegral/AdMaven SDKs. What the ad SDKs collect is their standard
+  behaviour, not auditable from this subset. No account system is
+  visible anywhere (no login activity; `login_ly` id exists in some
+  layout — possibly Xtream login; unproven).
+- `allowBackup=false`; data-extraction rules present.
 
 ## Inferred
 
-_(architecture, screens/flows, data flow — each tied to evidence)_
+Each inference is tied to the evidence above; none is observed
+directly.
+
+1. **Catalogue is server-driven and encrypted in transit/at rest.**
+   Splash blocks routing on a background init fetch with an offline
+   fallback; config keys drive update/ads/messages; payload decoder
+   `a.c()` accepts signed envelopes; no catalogue data is readable
+   in the APK; `assets/dataf` is opaque. The events/channels/sources
+   JSON almost certainly arrives through the same channel as config
+   (or a sibling fetch in `defpackage`), decoded by `a.c()/a.g()`.
+2. **`nr1` merges at least two config sources** (two JSON documents
+   + preferences; support wait read with primary/fallback key
+   spellings across both). Plausible pairings: Remote Config +
+   fetched JSON, or fetched JSON + bundled defaults. Which is
+   unknown.
+3. **Ad gate (`hw2`) is a frequency-capped interstitial manager**
+   keyed to the support-ad ad-free window: placements observed
+   (`support`, `external`), preload on resume, show-before-playback,
+   suppression inside the window (`nr1.m()/z()/a()` checks in
+   `PlayerActivity`). Network selection (Mintegral vs AdMaven vs
+   house) is inside it.
+4. **`de2.x()` resolver** turns some source descriptors into playable
+   URLs asynchronously — redirect/header/licence handling at
+   minimum. Its existence plus per-source UA/Referer/Origin/licence
+   fields implies sources are richer than bare URLs.
+5. **`assets/dataf`** is either an encrypted offline catalogue/
+   fallback, key/config material for `defpackage`, or size padding
+   with non-zero entropy; `size-padding.dat` is plain padding
+   (exact 5 MiB, name says so). Together they are ~10 MB of the
+   20 MB APK — the APK is deliberately fat.
+6. **`res/DJ.mp4`** is the splash/loading video (splash has an
+   animation area; `R.raw.loading_anim` exists). Mapping unproven
+   because resource file names are obfuscated.
+7. **Notifications are config announcements**, not push: no FCM in
+   manifest, but an inbox UI + delete-all + message banner exist.
+8. **Events data includes live scores/status** (score fields, live/
+   finished filters, refresh layout, category descriptions) — a
+   fixtures feed with status, refreshed client-side; cadence and
+   source unknown.
+9. **The app is a rebrandable template shape**: `ProApplication`
+   name, generic config keys, house-ad slots and signer-bound
+   config are consistent with a white-label IPTV/events app
+   configured per operator. (Shape inference only.)
 
 ## Unknown
 
-_(what static RE cannot establish: runtime behaviour, server-side
-logic, reflection/dynamic loading residue)_
+What static RE of this evidence cannot establish:
+
+- Live endpoint host(s) for config/catalogue/update (encrypted;
+  no app backend host in census shapes), and whether Firebase
+  Remote Config carries any of it.
+- Runtime config values: update URL/version policy, ad URLs/actions,
+  support wait/interval in production, message text, gate thresholds.
+- Stream sources themselves: providers, URL shapes, header/DRM
+  requirements per source, resolver (`de2`) behaviour.
+- Contents/role of `assets/dataf`; exact role of `res/5g.json`,
+  `res/sR.xml`, `res/DJ.mp4` mapping.
+- Everything inside `defpackage` not visible from call sites:
+  fragment internals (events/channels/favourites/playlists/more/
+  update/ad), drawer destinations, search semantics, favourites/
+  playlist persistence format, Xtream/M3U parsing details, ad-gate
+  frequency logic, notification generation, edge-policy purpose.
+- Whether AdMob is live or dead code; AdMaven integration depth;
+  Mintegral placements actually enabled.
+- Analytics/ad-id collection on/off (meta-data values redacted);
+  what Firebase projects/accounts back it (ids redacted/absent).
+- Forced vs optional update in production; update signer-check
+  enforcement point.
+- Runtime behaviour generally: first-run permission prompts, actual
+  ad frequency, playback success rates, TV focus behaviour. The APK
+  was never executed; JADX exit 3 means some `defpackage` method
+  bodies may be mis-decompiled.
+- Provenance beyond the download site: who operates the config
+  channel, and the relationship between site, signer ("Alex
+  Developer") and app brand.
 
 ## Feature matrix for the desktop clone
 
-| Feature | Clone / Adapt / Not cloned | Why |
+Mapping to existing CricDesk screens (Home/Live, Fixtures, Channels,
+Favourites, Search, Settings, HLS player, M3U). "Clone" = behaviour
+worth reproducing; "Adapt" = same user need, desktop/legal form;
+"Not cloned" = deliberately excluded.
+
+| Feature (evidence) | Clone / Adapt / Not cloned | Why / CricDesk mapping |
 |---|---|---|
-| _(filled after RE)_ | | |
+| Events home with All/Live/Today/Tomorrow/Upcoming filters, team flags, live badge, scores | Clone | Core screen. Maps to Home/Live + Fixtures; filters and status chips are the proven shape. Data must come from a legal/sample provider, not their feed. |
+| Sports tab (channels by sport) | Clone | Maps to Channels grouped by sport; same `rr` list reused. |
+| Categories → channel list | Clone | Maps to Channels category browser. |
+| Favourites | Clone | Existing Favourites screen; local persistence. |
+| Playlists/IPTV: M3U URL/file add | Clone | Existing M3U support; user-supplied playlists only. |
+| Xtream Codes login | Adapt | Only if user-supplied credentials to their own provider; never bundled accounts. Settings/Playlists. |
+| Manual stream add with UA/Referer/Origin/licence fields | Adapt | Header fields are legitimate for user streams; DRM licence field only for content the user is licensed for. No licence-fetching for third-party streams. |
+| Search across visible list | Clone | Existing Search; per-screen filter semantics match. |
+| Multi-source per event ("Link N" chips) + auto-failover + choose-source dialog | Clone | Best player idea in the app. HLS player: source switcher + failover counter with 30 s reset. Sources are user/legal ones. |
+| Player controls: lock, mute, resize fit/stretch/zoom, quality/audio/subtitle tracks, speed | Clone | Standard Media3 surface; desktop equivalents (keyboard shortcuts for lock/mute/fullscreen). |
+| Force-low-quality setting (`video_setting`, 720p cap) | Clone | Settings toggle capping rendition height — useful on weak connections. |
+| Related channels/events under player | Clone | Player side/below list from same catalogue. |
+| Config message banner in player | Adapt | Local announcement/notice bar; not a remote ad/message channel. |
+| PiP | Adapt | Desktop always-on-top mini-player window instead of Android PiP. |
+| Floating overlay player, multi-window | Adapt | Multiple always-on-top player windows is a genuinely good desktop feature; no overlay permission needed on desktop. Cap configurable like `floatings`. |
+| External playback (register as video player for VIEW intents) | Adapt | File/URL association + "open stream URL" entry; desktop equivalent. |
+| TV shell (4 top tabs, D-pad focus) | Adapt | Keyboard/remote navigation mode; favourites as first-class tab is worth copying in the desktop nav. |
+| Splash with offline panel + retry/settings shortcuts | Clone | Startup connectivity check with clear offline state. |
+| Self-update via config URL + APK install | Adapt | Desktop updater only through the project's own signed release channel; never a third-party config-pointed binary. Signer-check idea is sound. |
+| Startup house ad, interstitial ad gate, Mintegral/AdMaven/AdMob | Not cloned | Ad SDKs and ad-gating are the monetisation of a pirate aggregator; no place in CricDesk. |
+| Support-ad flow (watch ad → ad-free window) | Not cloned | Same reason; also deceptive-pattern adjacent (wait timers, early-close punishment dialog). |
+| Signed/encrypted config + catalogue channel, cert-pinned data plane | Not cloned | Exists to hide stream sources and prevent repackaging. CricDesk data providers stay open and inspectable. |
+| Anti-tamper (native seed, hash self-check, disguised .so) | Not cloned | No threat model for an open desktop clone. |
+| `assets/dataf` + size padding | Not cloned | Opaque/fat-APK tricks; nothing to reproduce. |
+| Notifications inbox (config announcements) | Adapt | Local notifications for followed events/fixtures only; no remote announcement channel. |
+| Telegram/email/share drawer links | Adapt | Share/copy-link is fine; operator community links are theirs, not cloned. |
+| Edge-policy wait interstitial | Not cloned | Purpose unknown, shape is a timed gate before content; no desktop need. |
+| Cleartext-everything transport | Not cloned | HTTPS by default; http only where a user-supplied playlist/stream requires it, visibly. |
+| Firebase Analytics/Crashlytics/ad-id | Not cloned | No tracking in the clone; crash reporting only if opt-in and self-hosted. |
+
+## Headline findings
+
+1. The app is a thin unobfuscated shell (19 classes) over 4,272
+   R8-flattened `defpackage` classes; Mintegral alone is 1,795
+   classes (28% of the dex). Feature logic is mostly behind the
+   obfuscation boundary; call sites and contracts are what static
+   RE can prove.
+2. No app backend host exists in plaintext anywhere in the APK.
+   Config/catalogue arrive through an encrypted, RSA-signed,
+   certificate-pinned channel decoded by `utils/a`; endpoints are
+   embedded encrypted in `defpackage`. The only gist reference is
+   inside the Mintegral SDK, not the app.
+3. Anti-tamper is serious: native seed library disguised as
+   `libdatastore_profile.so`, cert/version-bound key derivation,
+   dex/arsc/.so hash self-checks. Repackaging breaks the data
+   channel by design.
+4. Player is the strongest part: Media3 HLS/DASH/RTSP, multi-source
+   chips with automatic failover, quality cap setting, PiP, related
+   content, plus a multi-window floating overlay player service.
+5. Monetisation is layered and aggressive: Mintegral + AdMaven +
+   server-driven startup ad + interstitial gate before playback +
+   "support ad" trade (watch/stay → ad-free hours).
+6. Full self-update channel (config URL, in-app download with
+   progress, signer check, FileProvider install) — sideload-only
+   distribution, self-signed "Alex Developer" cert, v1+v2+v3.
+7. ~10 MB of the 20 MB APK is two opaque assets (`dataf` 5.0 MB +
+   `size-padding.dat` 5 MiB); catalogue data is not readable in the
+   APK as shipped.
+8. User-playlist support is real: M3U URL/file, Xtream login, manual
+   streams with UA/Referer/Origin/DRM-licence fields.
+9. No FCM, no account system, restrained permissions except overlay
+   + install-packages; cleartext traffic and mixed-content WebView
+   allowed app-wide.
