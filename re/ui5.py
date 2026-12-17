@@ -58,6 +58,27 @@ System-dialog hygiene follows runtime4.py: Chrome disabled before
 cold launch; ANR/stopped dialogs dismissed only when title+button
 belong to a system package (never the app package).
 
+Fix round (CI 50059339312: phone job SUCCESS; cold launch, home
+after Refresh 162 nodes/8 rows, tabs, favourites-empty, legal
+playback+PiP and storage proved; event_filters found=[], drawer
+open false on a 34-node degraded screen, playlists unreachable,
+settings absent, rotation bounds unchanged, initial home was the
+34-node launcher until Refresh): a pre-navigation health gate
+(app top + home tabs + sane app-node count; relaunch + settle +
+Refresh when launcher/degraded) runs before the filter/search/
+playlists/drawer/settings/rotation legs and inside open_drawer;
+the drawer is opened by verified strategies in order (left-edge
+swipe, hamburger content-desc/rid variants, top-left clickable
+bounds candidates) with the winning strategy recorded; event
+filters match text/content-desc variants inside a chip-sized
+tap-bounds guard (never a card row) plus a horizontal chip-row
+scroll/position heuristic, with a safe-labels census shape when
+still not found; search waits longer for an EditText/SearchView/
+focused field and types only into a real field; playlists (and
+settings) fall back to drawer-scroll then overflow-menu routes;
+rotation uses wm user-rotation lock + settings user_rotation and
+verifies via dumpsys window orientation shape, restoring after.
+
 Outputs: <out-dir>/ui5.json + <out-dir>/ui5.md. Stdlib only.
 """
 
@@ -132,6 +153,12 @@ MAX_CAPTURE_ATTEMPTS = 6
 MAX_DRAWER_ITEMS = 20
 MAX_SETTINGS_ITEMS = 14
 MAX_STORAGE_FILES = 2000
+# Health gate: proved home was 162 nodes; launcher/degraded screens
+# were 34 nodes. A sane home needs the app on top, bottom tabs, and
+# at least this many app-package nodes (catalogue may be empty, so
+# row candidates are NOT required).
+HEALTH_MIN_APP_NODES = 50
+HEALTH_MAX_RECOVERY_ROUNDS = 2
 MAX_PREF_KEYS_PER_FILE = 200
 MAX_DB_PULL_BYTES = 64 * 1024 * 1024
 
@@ -170,7 +197,10 @@ KNOWN_LABELS = {
     "search channels", "search", "all", "live", "today", "finished",
     "tomorrow", "upcoming", "recent", "home", "menu",
     "open navigation drawer", "navigation drawer", "more options",
-    "navigate up", "back", "close", "cancel", "ok", "done", "save",
+    "open drawer", "main menu", "options", "all events", "live now",
+    "completed", "ended", "scheduled", "fixtures", "my playlists",
+    "playlist", "navigate up", "back", "close", "cancel", "ok",
+    "done", "save",
     "add", "delete", "remove", "edit", "retry", "try again",
     "loading", "please wait", "no favourites found",
     "no favorites found", "no relevant content found",
@@ -329,6 +359,10 @@ class Runner:
         self.connectivity_disabled = False
         self.root_mode = False
         self.run_as_ok = False
+        self.display_w = None
+        self.display_h = None
+        self.last_drawer_strategy = None
+        self.playlists_route = None
         self.current_screen = "start"
         self.report = {
             "meta": {
@@ -344,6 +378,8 @@ class Runner:
             "screens": [],
             "navigation_map": [],
             "verdicts": {},
+            "health_gates": [],
+            "drawer_open_attempts": [],
         }
 
     # -- plumbing ------------------------------------------------------
@@ -453,6 +489,10 @@ class Runner:
         density = self.shell("wm density", timeout=15)
         m = re.search(r"(\d+)", density["stdout"])
         self.density_dpi = int(m.group(1)) if m else None
+        wm = re.search(r"(\d+)x(\d+)", size["stdout"])
+        if wm:
+            self.display_w = int(wm.group(1))
+            self.display_h = int(wm.group(2))
         self.report["meta"]["emulator"] = {
             "wait_for_device_rc": wait["rc"],
             "sdk": props["ro.build.version.sdk"],
@@ -1270,6 +1310,279 @@ class Runner:
                 self.current_screen = "home"
         return screen, nodes, record
 
+    # -- health gate / shape helpers (fix round) -------------------------
+
+    def _display_size(self, nodes=None):
+        """Current-orientation size from node bounds, else wm size,
+        else the pixel_6 profile the workflow pins."""
+        max_x = max_y = 0
+        for node in nodes or []:
+            bt = bounds_tuple(node["bounds"])
+            if bt:
+                max_x = max(max_x, bt[2])
+                max_y = max(max_y, bt[3])
+        if max_x >= 320 and max_y >= 320:
+            return max_x, max_y
+        if self.display_w and self.display_h:
+            return self.display_w, self.display_h
+        return 1080, 2400
+
+    def _swipe(self, x1, y1, x2, y2, duration_ms=350, settle_s=2.0):
+        self.shell(
+            f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} "
+            f"{int(duration_ms)}", timeout=15)
+        time.sleep(settle_s)
+
+    def _labels_census_shape(self, nodes, context="app"):
+        """Safe-labels census shape for a not-found diagnosis: known/
+        category/safe-context labels verbatim, everything else only
+        as category counts. Never an unknown label verbatim."""
+        known, categories = [], []
+        cats = collections.Counter()
+        unknown = 0
+        for node in nodes:
+            if node["package"] != self.package:
+                continue
+            for value in (node["text"], node["desc"]):
+                if not value:
+                    continue
+                cats[label_category(value)] += 1
+                shown = emit_label(value, context)
+                if shown is None:
+                    unknown += 1
+                elif norm_label(value) in CATEGORY_LABELS:
+                    if shown not in categories:
+                        categories.append(shown)
+                elif shown not in known:
+                    known.append(shown)
+        width, height = self._display_size(nodes)
+        top_clickables = []
+        for node in nodes:
+            if node["package"] != self.package \
+                    or not node["clickable"]:
+                continue
+            bt = bounds_tuple(node["tap_bounds"])
+            if not bt or bt[1] > height * 0.5:
+                continue
+            labels = [emit_label(v, context)
+                      for v in self._descendant_labels(node) if v]
+            top_clickables.append({
+                "x": bt[0], "y": bt[1],
+                "w": bt[2] - bt[0], "h": bt[3] - bt[1],
+                "class_tail": node["class_tail"],
+                "safe_labels": [v for v in labels if v][:4],
+                "label_categories": dict(collections.Counter(
+                    label_category(v)
+                    for v in self._descendant_labels(node) if v)),
+            })
+        top_clickables.sort(key=lambda c: (c["y"], c["x"]))
+        return {
+            "node_count": len(nodes),
+            "app_node_count": sum(
+                1 for n in nodes if n["package"] == self.package),
+            "display_shape": [width, height],
+            "known_labels": known[:60],
+            "category_examples": categories[:20],
+            "label_categories": dict(cats),
+            "unknown_label_count": unknown,
+            "top_clickables": top_clickables[:24],
+            "chip_rows": [self._chip_row_shape(row, context)
+                          for row in self._chip_row_candidates(nodes)],
+        }
+
+    def _chip_row_candidates(self, nodes):
+        """Horizontal scrollable rows in the upper screen that could
+        be a filter chip row, with their chip-sized clickable
+        children in x order. Internal: carries node refs."""
+        width, height = self._display_size(nodes)
+        rows = []
+        for node in nodes:
+            if node["package"] != self.package \
+                    or not node["scrollable"]:
+                continue
+            bt = bounds_tuple(node["bounds"])
+            if not bt:
+                continue
+            row_w, row_h = bt[2] - bt[0], bt[3] - bt[1]
+            if row_w < width * 0.6 or not 40 <= row_h <= 320 \
+                    or bt[1] > height * 0.55:
+                continue
+            chips = []
+            seen = set()
+            for child in self._walk(node):
+                if child is node or not child["clickable"]:
+                    continue
+                ct = bounds_tuple(child["bounds"])
+                if not ct or child["bounds"] in seen:
+                    continue
+                chip_w, chip_h = ct[2] - ct[0], ct[3] - ct[1]
+                if chip_w < 48 or chip_w > width * 0.5 \
+                        or chip_h < 32 or chip_h > row_h + 40:
+                    continue
+                seen.add(child["bounds"])
+                chips.append({
+                    "node": child, "bounds": child["bounds"],
+                    "x": ct[0], "w": chip_w, "h": chip_h,
+                    "labels": [v for v in
+                               self._descendant_labels(child) if v],
+                    "selected": child["selected"],
+                    "checked": child["checked"],
+                })
+            # Drop chips contained in a wider chip (nested clickables).
+            chips = [c for c in chips if not any(
+                o is not c
+                and bounds_tuple(o["bounds"])[0]
+                <= bounds_tuple(c["bounds"])[0]
+                and bounds_tuple(o["bounds"])[2]
+                >= bounds_tuple(c["bounds"])[2]
+                for o in chips)]
+            chips.sort(key=lambda c: c["x"])
+            if len(chips) >= 2:
+                rows.append({"node": node, "bounds": node["bounds"],
+                             "x": bt[0], "y": bt[1], "w": row_w,
+                             "h": row_h, "chips": chips})
+        rows.sort(key=lambda r: r["y"])
+        return rows
+
+    def _chip_row_shape(self, row, context="app"):
+        return {
+            "y": row["y"], "h": row["h"], "w": row["w"],
+            "chip_count": len(row["chips"]),
+            "chips": [{
+                "x": chip["x"], "w": chip["w"], "h": chip["h"],
+                "safe_labels": [v for v in (
+                    emit_label(v, context) for v in chip["labels"])
+                    if v][:3],
+                "label_categories": dict(collections.Counter(
+                    label_category(v) for v in chip["labels"])),
+                "selected": chip["selected"],
+            } for chip in row["chips"][:12]],
+        }
+
+    def _health_assessment(self, screen, nodes):
+        top = (screen or {}).get("top_activity")
+        app_nodes = sum(1 for n in nodes
+                        if n["package"] == self.package)
+        app_top = bool(top and top.startswith(self.package + "/"))
+        home = self.home_visible(nodes)
+        drawer = self._drawer_open(nodes)
+        overlay = self._overlay_open(nodes)
+        reasons = []
+        if not app_top:
+            reasons.append("launcher_top" if self._is_launcher_top(top)
+                           else "app_not_on_top")
+        if app_top and not home:
+            reasons.append("home_tabs_not_visible")
+        if app_nodes < HEALTH_MIN_APP_NODES:
+            reasons.append(
+                f"app_nodes_{app_nodes}_below_{HEALTH_MIN_APP_NODES}")
+        if drawer:
+            reasons.append("drawer_open")
+        if overlay:
+            reasons.append("overlay_open")
+        return {
+            "top_activity": top, "app_top": app_top,
+            "launcher_top": self._is_launcher_top(top),
+            "node_count": len(nodes), "app_node_count": app_nodes,
+            "home_tabs_visible": home, "drawer_open": drawer,
+            "overlay_open": overlay,
+            "row_candidates": (screen or {}).get(
+                "controls", {}).get("row_candidates"),
+            "healthy": app_top and home and not drawer
+            and not overlay and app_nodes >= HEALTH_MIN_APP_NODES,
+            "reasons": reasons,
+        }
+
+    def _tap_refresh(self, nodes):
+        """Tap an exact Refresh top action (chip-sized tap bounds in
+        the toolbar zone only, never a row). Returns True if tapped."""
+        width, height = self._display_size(nodes)
+        candidates = []
+        for node in nodes:
+            if node["package"] != self.package or not node["enabled"]:
+                continue
+            if not any(norm_label(v) == "refresh"
+                       for v in (node["text"], node["desc"]) if v):
+                continue
+            bt = bounds_tuple(node["tap_bounds"])
+            if bt and bt[1] < height * 0.35 \
+                    and (bt[2] - bt[0]) <= width * 0.45 \
+                    and (bt[3] - bt[1]) <= 240:
+                candidates.append((bt[1], bt[0], node))
+        if not candidates:
+            return False
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return self.tap_node(candidates[0][2], settle_s=4.0)
+
+    def ensure_healthy_home(self, label):
+        """Pre-navigation health gate. Healthy = app on top + home
+        tabs + sane app-node count, no drawer/overlay. Launcher or
+        degraded (the 34-node screens of CI 50059339312) triggers
+        relaunch + settle + Refresh, bounded; a merely-off-home app
+        screen is backed home first. Never raises; the record lands
+        in report['health_gates'] either way."""
+        record = {"label": label, "checks": [], "actions": [],
+                  "healthy": False}
+        refresh_tried = relaunch_tried = home_tried = False
+        screen, nodes = None, []
+        for round_no in range(HEALTH_MAX_RECOVERY_ROUNDS + 1):
+            screen, nodes, _c = self.dump_screen(
+                f"pre:health-{label}", context="app",
+                record_screen=False)
+            check = self._health_assessment(screen, nodes)
+            record["checks"].append(check)
+            if check["healthy"]:
+                record["healthy"] = True
+                self.current_screen = "home"
+                break
+            if round_no >= HEALTH_MAX_RECOVERY_ROUNDS:
+                break
+            if check["drawer_open"]:
+                record["actions"].append("back_close_drawer")
+                self.back()
+                continue
+            if not check["app_top"]:
+                record["actions"].append("relaunch_settle_refresh")
+                relaunch_tried = True
+                self.launch(f"health-{label}-relaunch")
+                time.sleep(3)
+                _s, fresh, _c = self.dump_screen(
+                    f"pre:health-{label}-refresh", context="app",
+                    record_screen=False)
+                if self._tap_refresh(fresh):
+                    refresh_tried = True
+                    record["actions"].append("refresh_after_relaunch")
+                continue
+            if not check["home_tabs_visible"] \
+                    and check["app_node_count"] \
+                    >= HEALTH_MIN_APP_NODES and not home_tried:
+                home_tried = True
+                record["actions"].append("back_to_home")
+                self.back_to_home()
+                continue
+            if not refresh_tried and self._tap_refresh(nodes):
+                refresh_tried = True
+                record["actions"].append("refresh_degraded_home")
+                continue
+            if not relaunch_tried:
+                relaunch_tried = True
+                record["actions"].append("relaunch_settle_refresh")
+                self.launch(f"health-{label}-relaunch")
+                time.sleep(3)
+                _s, fresh, _c = self.dump_screen(
+                    f"pre:health-{label}-refresh", context="app",
+                    record_screen=False)
+                if self._tap_refresh(fresh):
+                    refresh_tried = True
+                    record["actions"].append("refresh_after_relaunch")
+                continue
+            record["actions"].append("back_bounded")
+            self.back()
+        record["final"] = record["checks"][-1] if record["checks"] \
+            else None
+        self.report["health_gates"].append(record)
+        return screen, nodes, record
+
     def _overlay_open(self, nodes):
         labels = {norm_label(v) for n in nodes
                   for v in (n["text"], n["desc"]) if v}
@@ -1277,53 +1590,272 @@ class Runner:
                     "notifications"}
         return bool(labels & overlays) and "navigate up" in labels
 
-    def _drawer_open(self, nodes):
+    def _drawer_evidence(self, nodes):
         labels = {norm_label(v) for n in nodes
+                  if n["package"] == self.package
                   for v in (n["text"], n["desc"]) if v}
-        drawerish = {"playlists", "playlists/iptv", "network stream",
-                     "telegram", "exit", "update app", "copyright"}
-        return len(labels & drawerish) >= 2
+        strong = {"playlists/iptv", "network stream", "telegram",
+                  "exit", "update app", "floating player",
+                  "cric score", "foot score", "enable low quality"}
+        drawerish = strong | {"playlists", "copyright", "settings",
+                              "notifications", "contact", "share",
+                              "favourites", "favorites", "about",
+                              "privacy policy"}
+        return {
+            "opened": len(labels & strong) >= 2
+            or len(labels & drawerish) >= 4,
+            "strong_labels": sorted(labels & strong),
+            "drawerish_labels": sorted(labels & drawerish),
+            "node_count": len(nodes),
+            "app_node_count": sum(
+                1 for n in nodes if n["package"] == self.package),
+        }
+
+    def _drawer_open(self, nodes):
+        return self._drawer_evidence(nodes)["opened"]
+
+    def _toolbar_candidates(self, nodes, side):
+        """Small clickable toolbar-zone nodes on one side, excluding
+        known top actions (search/refresh/favourites/tabs) so a
+        bounds guess can never tap those, a row, or an ad."""
+        width, height = self._display_size(nodes)
+        excluded = {"search", "search channels", "refresh",
+                    "favourite channels", "favorite channels",
+                    "favourites", "favorites", "live events",
+                    "sports", "categories", "navigate up", "back",
+                    "close", "more options"}
+        candidates = []
+        seen = set()
+        for node in nodes:
+            if node["package"] != self.package \
+                    or not node["clickable"] or not node["enabled"]:
+                continue
+            bt = bounds_tuple(node["bounds"])
+            if not bt or node["bounds"] in seen:
+                continue
+            node_w, node_h = bt[2] - bt[0], bt[3] - bt[1]
+            if not 40 <= node_w <= width * 0.35 \
+                    or not 40 <= node_h <= 240 \
+                    or bt[1] > height * 0.18:
+                continue
+            if side == "left" and bt[0] > width * 0.25:
+                continue
+            if side == "right" and bt[2] < width * 0.75:
+                continue
+            labels = {norm_label(v) for v in
+                      self._descendant_labels(node) if v}
+            if labels & excluded:
+                continue
+            seen.add(node["bounds"])
+            candidates.append((bt[0] if side == "left" else -bt[2],
+                               bt[1], node_w * node_h, node))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in candidates]
+
+    def _recover_home_if_needed(self, label, nodes):
+        """After a failed drawer/overflow strategy the app may be on
+        a sub-screen or degraded; restore a healthy home before the
+        next strategy. Returns fresh nodes."""
+        screen = {"top_activity": self.top_activity(),
+                  "controls": {}}
+        check = self._health_assessment(screen, nodes)
+        if check["healthy"]:
+            return nodes
+        _screen, fresh, _record = self.ensure_healthy_home(label)
+        return fresh
 
     def open_drawer(self, screen_label="drawer"):
-        """Open the navigation drawer via its labelled affordance;
-        fallback: top-left toolbar icon shape. Returns
-        (screen, nodes, method)."""
+        """Open the navigation drawer, verified by drawer item
+        labels appearing. Strategies in order: (1) left-edge swipe
+        from x=0, (2) hamburger content-desc / resource-id variants,
+        (3) top-left clickable nodes by bounds. A health gate runs
+        first (CI 50059339312 tried this on a 34-node degraded
+        screen). The winning strategy is recorded in
+        report['drawer_open_attempts'] and returned as method;
+        (screen, nodes, None) if every strategy fails."""
         _pre, nodes, _c = self.dump_screen(
             "pre:drawer", context="app", record_screen=False)
         if self._drawer_open(nodes):
             screen, nodes, _c = self.dump_screen(screen_label,
                                                  context="drawer")
+            self.last_drawer_strategy = "already_open"
             self.edge(screen_label, "drawer already open", True)
             return screen, nodes, "already_open"
-        node, _matched = self.find_node(
-            nodes, [r"open navigation drawer", r"navigation drawer",
-                    r"^menu$"], prefer="top")
-        method = "labelled_affordance"
-        if node is None:
-            # Unlabelled top-left clickable icon (hamburger shape).
-            icons = []
-            for cand in nodes:
-                if cand["package"] != self.package \
-                        or not cand["clickable"]:
+        check = self._health_assessment(_pre, nodes)
+        if not check["healthy"]:
+            _screen, nodes, _record = self.ensure_healthy_home(
+                "drawer")
+            if self._drawer_open(nodes):
+                screen, nodes, _c = self.dump_screen(
+                    screen_label, context="drawer")
+                self.last_drawer_strategy = "already_open"
+                self.edge(screen_label, "drawer already open", True)
+                return screen, nodes, "already_open"
+        attempts = []
+
+        def attempt(strategy, act):
+            act()
+            screen, fresh, _c = self.dump_screen(
+                screen_label, context="drawer", record_screen=False)
+            evidence = self._drawer_evidence(fresh)
+            attempts.append({"strategy": strategy,
+                             "verified": evidence["opened"],
+                             "evidence": evidence})
+            return screen, fresh, evidence["opened"]
+
+        def finish(screen, fresh, method):
+            self.report["drawer_open_attempts"].append({
+                "screen_label": screen_label, "method": method,
+                "attempts": attempts})
+            self.last_drawer_strategy = method
+            if screen is not None:
+                self.report["screens"].append(screen)
+            self.edge(screen_label,
+                      f"open drawer ({method or 'failed'})",
+                      method is not None,
+                      f"top={(screen or {}).get('top_activity')}")
+            return screen, fresh, method
+
+        # 1. Left-edge swipe gesture (drawer edge drag; horizontal
+        #    only, never a row tap, so no playback risk).
+        width, height = self._display_size(nodes)
+        screen, nodes, opened = attempt(
+            "edge_swipe",
+            lambda: self._swipe(0, height * 0.45, width * 0.62,
+                                height * 0.45, duration_ms=350,
+                                settle_s=2.5))
+        if opened:
+            return finish(screen, nodes, "edge_swipe")
+        nodes = self._recover_home_if_needed("drawer-retry", nodes)
+        # 2. Hamburger content-desc variants, then resource-id shape.
+        width, height = self._display_size(nodes)
+        hamburger = None
+        hamburger_method = "hamburger_content_desc"
+        for pattern in (r"open navigation drawer",
+                        r"navigation drawer", r"open drawer",
+                        r"main menu", r"open menu", r"^menu$",
+                        r"hamburger"):
+            node, _matched = self.find_node(nodes, [pattern],
+                                            prefer="top")
+            if node is None:
+                continue
+            bt = bounds_tuple(node["tap_bounds"])
+            if bt and bt[1] < height * 0.25 \
+                    and (bt[2] - bt[0]) <= width * 0.45 \
+                    and (bt[3] - bt[1]) <= 280:
+                hamburger = node
+                break
+        if hamburger is None:
+            for node in nodes:
+                if node["package"] != self.package \
+                        or not node["enabled"]:
                     continue
-                bt = bounds_tuple(cand["bounds"])
-                if bt and bt[0] < 160 and bt[1] < 260 \
-                        and (bt[2] - bt[0]) <= 220 \
-                        and (bt[3] - bt[1]) <= 220:
-                    icons.append(cand)
-            node = icons[0] if icons else None
-            method = "top_left_icon_shape"
-        if node is None:
-            self.edge(screen_label, "open drawer", False,
-                      "no drawer affordance")
-            return None, nodes, None
-        self.tap_node(node)
-        screen, nodes, _c = self.dump_screen(screen_label,
-                                             context="drawer")
-        opened = self._drawer_open(nodes)
-        self.edge(screen_label, f"open drawer ({method})", opened,
-                  f"top={screen.get('top_activity')}")
-        return screen, nodes, method if opened else None
+                if not re.search(
+                        r"drawer|hamburger|nav[_-]?menu|menu[_-]?icon|"
+                        r"navigation", node["rid_tail"],
+                        re.IGNORECASE):
+                    continue
+                bt = bounds_tuple(node["tap_bounds"])
+                if bt and bt[0] < width * 0.3 \
+                        and bt[1] < height * 0.25 \
+                        and (bt[2] - bt[0]) <= width * 0.45:
+                    hamburger = node
+                    hamburger_method = "hamburger_rid_tail"
+                    break
+        if hamburger is not None:
+            screen, nodes, opened = attempt(
+                hamburger_method,
+                lambda: self.tap_node(hamburger, settle_s=2.5))
+            if opened:
+                return finish(screen, nodes, hamburger_method)
+            nodes = self._recover_home_if_needed("drawer-retry",
+                                                 nodes)
+        else:
+            attempts.append({"strategy": "hamburger_content_desc",
+                             "verified": False,
+                             "evidence": {"reason":
+                                          "no desc/rid variant"}})
+        # 3. Top-left clickable nodes by bounds (not just icon
+        #    shape), each verified, bounded to three candidates.
+        for index in range(3):
+            candidates = self._toolbar_candidates(nodes, "left")
+            if index >= len(candidates):
+                break
+            candidate = candidates[index]
+            screen, nodes, opened = attempt(
+                f"top_left_clickable_bounds_{index}",
+                lambda c=candidate: self.tap_node(c, settle_s=2.5))
+            if opened:
+                return finish(
+                    screen, nodes,
+                    f"top_left_clickable_bounds_{index}")
+            nodes = self._recover_home_if_needed("drawer-retry",
+                                                 nodes)
+        return finish(screen, nodes, None)
+
+    def _open_overflow_menu(self, screen_label="overflow-menu"):
+        """Overflow (three-dot) menu via content-desc variants, then
+        top-right clickable bounds candidates, verified by menu
+        labels appearing. Returns (screen, nodes, method|None)."""
+        _pre, nodes, _c = self.dump_screen(
+            f"pre:{screen_label}", context="app",
+            record_screen=False)
+        menuish = {"settings", "playlists", "playlists/iptv",
+                   "share", "about", "exit", "update app", "update",
+                   "notifications", "telegram", "contact",
+                   "copyright", "network stream", "privacy policy"}
+        attempts = []
+
+        def verify(fresh):
+            labels = {norm_label(v) for n in fresh
+                      if n["package"] == self.package
+                      for v in (n["text"], n["desc"]) if v}
+            return sorted(labels & menuish)
+
+        width, height = self._display_size(nodes)
+        targets = []
+        for pattern in (r"more options", r"^overflow$",
+                        r"overflow menu", r"^options$", r"^more$"):
+            node, _matched = self.find_node(nodes, [pattern],
+                                            prefer="top")
+            if node is None:
+                continue
+            bt = bounds_tuple(node["tap_bounds"])
+            if bt and bt[1] < height * 0.25 \
+                    and (bt[2] - bt[0]) <= width * 0.45 \
+                    and (bt[3] - bt[1]) <= 280:
+                targets.append(("overflow_content_desc", node))
+                break
+        for index, candidate in enumerate(
+                self._toolbar_candidates(nodes, "right")[:2]):
+            targets.append(
+                (f"top_right_clickable_bounds_{index}", candidate))
+        screen = None
+        for method, target in targets:
+            self.tap_node(target, settle_s=2.5)
+            screen, nodes, _c = self.dump_screen(
+                screen_label, context="menu", record_screen=False)
+            found = verify(nodes)
+            attempts.append({"strategy": method,
+                             "verified": bool(found),
+                             "menu_labels": found})
+            if found:
+                self.report.setdefault(
+                    "overflow_open_attempts", []).append({
+                        "screen_label": screen_label,
+                        "method": method, "attempts": attempts})
+                self.report["screens"].append(screen)
+                self.edge(screen_label,
+                          f"open overflow ({method})", True)
+                return screen, nodes, method
+            nodes = self._recover_home_if_needed(
+                "overflow-retry", nodes)
+        self.report.setdefault("overflow_open_attempts", []).append({
+            "screen_label": screen_label, "method": None,
+            "attempts": attempts})
+        self.edge(screen_label, "open overflow", False,
+                  "no verified overflow menu")
+        return screen, nodes, None
 
     def labelled_clickables(self, nodes, context):
         """Enumerate distinct labelled clickable rows (drawer/settings
@@ -1377,6 +1909,22 @@ class Runner:
     def cold_launch_home(self):
         record = self.launch("cold-launch")
         screen, nodes, _c = self.dump_screen("home", context="app")
+        # CI 50059339312: this first home was the 34-node launcher
+        # until a later Refresh. Gate it now so no leg inherits a
+        # degraded screen.
+        check = self._health_assessment(screen, nodes)
+        record["home_health_initial"] = check
+        if not check["healthy"]:
+            _s, nodes, gate = self.ensure_healthy_home("cold-launch")
+            record["home_health_gate"] = {
+                "healthy": gate["healthy"],
+                "actions": gate["actions"],
+                "final": gate["final"]}
+            screen, nodes, _c = self.dump_screen(
+                "home-after-health-gate", context="app")
+            record["top_activity"] = screen.get("top_activity")
+        record["home_node_count"] = screen.get("node_count")
+        record["home_app_node_count"] = screen.get("app_node_count")
         record["home_row_candidates"] = \
             screen.get("controls", {}).get("row_candidates")
         record["home_known_labels"] = screen.get("known_labels", [])
@@ -1400,54 +1948,228 @@ class Runner:
                 "top_activity": record.get("top_activity"),
                 "rows": record["home_row_candidates"]}
 
+    _FILTER_VARIANTS = {
+        "All": {"all", "all events", "everything"},
+        "Live": {"live", "live now", "on air", "playing now"},
+        "Today": {"today", "today's", "todays"},
+        "Finished": {"finished", "completed", "ended", "results",
+                     "past"},
+        "Tomorrow": {"tomorrow", "tomorrow's", "tomorrows"},
+        "Upcoming": {"upcoming", "scheduled", "fixtures",
+                     "coming up"},
+        "Recent": {"recent", "recently", "latest"},
+    }
+    _FILTER_CANONICAL_ORDER = ("All", "Live", "Today", "Finished",
+                               "Tomorrow")
+
+    @staticmethod
+    def _norm_chip_label(value):
+        text = norm_label(value)
+        text = re.sub(r"[\s•·|/-]*\(?\d+\)?$", "", text).strip()
+        return text.strip(" •·|/-")
+
+    def _find_filter_chip(self, nodes, name):
+        """Filter chip by text/content-desc variants (case-insensitive,
+        count suffixes stripped, 'Filter: Live'-style descs allowed).
+        HARD GUARD: tap bounds must be chip-sized in the upper screen
+        -- a 'Live' badge inside an event card resolves to the card
+        row as tap ancestor and must never be tapped (playback)."""
+        variants = self._FILTER_VARIANTS[name]
+        width, height = self._display_size(nodes)
+        row_bounds = [bounds_tuple(row["bounds"])
+                      for row in self._chip_row_candidates(nodes)]
+        candidates = []
+        for node in nodes:
+            if node["package"] != self.package or not node["enabled"]:
+                continue
+            bt = bounds_tuple(node["tap_bounds"])
+            if not bt or (bt[2] - bt[0]) > width * 0.45 \
+                    or not 32 <= (bt[3] - bt[1]) <= 220 \
+                    or bt[1] > height * 0.5 or bt[3] > height * 0.85:
+                continue
+            for field in ("text", "desc"):
+                value = node[field]
+                if not value:
+                    continue
+                norm = self._norm_chip_label(value)
+                if norm in ("live events", "sports", "categories"):
+                    continue
+                if norm in variants:
+                    score, via = 0, f"{field}_exact"
+                elif any(re.search(rf"\b{re.escape(variant)}\b", norm)
+                         for variant in variants) \
+                        and len(norm) <= 32:
+                    score, via = 1, f"{field}_variant"
+                else:
+                    continue
+                in_row = any(rb and rb[0] <= bt[0] and rb[1] <= bt[1]
+                             and rb[2] >= bt[2] and rb[3] >= bt[3]
+                             for rb in row_bounds)
+                area = (bt[2] - bt[0]) * (bt[3] - bt[1])
+                candidates.append(
+                    ((score, 0 if in_row else 1, bt[1], area),
+                     node, value, via))
+                break
+        if not candidates:
+            return None, None, None
+        candidates.sort(key=lambda item: item[0])
+        _key, node, value, via = candidates[0]
+        return node, value, via
+
+    def _positional_filter_chip(self, nodes, name):
+        """Last resort: canonical-order position inside a horizontal
+        chip row (>=4 chips, not a sport-category row, no chip
+        already label-matched to a different filter). A chip tap is
+        a filter change only; the assumption is recorded, and such a
+        find does not count toward a 'proved' verdict."""
+        if name not in self._FILTER_CANONICAL_ORDER:
+            return None, None
+        index = self._FILTER_CANONICAL_ORDER.index(name)
+        all_variants = set().union(*self._FILTER_VARIANTS.values())
+        for row in self._chip_row_candidates(nodes):
+            chips = row["chips"]
+            if len(chips) < 4 or index >= len(chips):
+                continue
+            chip_norms = [self._norm_chip_label(v)
+                          for chip in chips for v in chip["labels"]]
+            if sum(1 for v in chip_norms
+                   if v in CATEGORY_LABELS) >= 2:
+                continue
+            if any(v in all_variants for v in chip_norms):
+                continue
+            return chips[index]["node"], {
+                "chip_index": index, "chip_count": len(chips),
+                "row_y": row["y"], "row_h": row["h"]}
+        return None, None
+
     def explore_filters_refresh(self):
+        _s, _n, gate = self.ensure_healthy_home("filters")
         counts = {}
+        census_shape = None
         for name in ("All", "Live", "Today", "Finished", "Tomorrow",
                      "Upcoming", "Recent"):
             _pre, nodes, _c = self.dump_screen(
                 f"pre:filter-{name.lower()}", context="app",
                 record_screen=False)
-            node, _m = self.find_node(nodes, [rf"^{name}$"],
-                                      prefer="top")
+            node, matched, via = self._find_filter_chip(nodes, name)
+            scroll_attempts = 0
+            positional = None
+            # Chip may be off-screen right in a scrollable chip row:
+            # swipe the row itself (never a card row) and retry.
+            while node is None and scroll_attempts < 2:
+                rows = self._chip_row_candidates(nodes)
+                if not rows:
+                    break
+                width, _height = self._display_size(nodes)
+                row = rows[0]
+                y = row["y"] + row["h"] // 2
+                self._swipe(width * 0.82, y, width * 0.25, y,
+                            duration_ms=300, settle_s=1.8)
+                scroll_attempts += 1
+                _pre, nodes, _c = self.dump_screen(
+                    f"pre:filter-{name.lower()}-scroll",
+                    context="app", record_screen=False)
+                node, matched, via = self._find_filter_chip(nodes,
+                                                            name)
+            if node is None and scroll_attempts == 0:
+                node, positional = self._positional_filter_chip(
+                    nodes, name)
+                if node is not None:
+                    via = "positional_chip_row"
+                    matched = None
             if node is None:
-                counts[name] = {"found": False}
+                counts[name] = {"found": False,
+                                "chip_row_scroll_attempts":
+                                    scroll_attempts}
+                if census_shape is None:
+                    census_shape = self._labels_census_shape(nodes)
                 continue
             self.tap_node(node, settle_s=3.0)
-            screen, _n, _c = self.dump_screen(
+            screen, after, _c = self.dump_screen(
                 f"home-filter-{name.lower()}", context="app")
+            selected = [emit_label(v, "app")
+                        for n in after
+                        if n["selected"] or n["checked"]
+                        for v in (n["text"], n["desc"]) if v]
             counts[name] = {
                 "found": True,
+                "found_via": via,
+                "matched_safe_label": emit_label(matched, "app")
+                if matched else None,
+                "chip_row_scroll_attempts": scroll_attempts,
+                "positional_shape": positional,
                 "row_candidates":
                     screen.get("controls", {}).get("row_candidates"),
                 "empty_state": screen.get("empty_state", {}),
                 "label_categories": screen.get("label_categories", {}),
+                "selected_safe_labels":
+                    [v for v in dict.fromkeys(selected) if v][:6],
             }
             self.edge(f"home-filter-{name.lower()}",
-                      f"tap filter chip {name}", True)
+                      f"tap filter chip {name} ({via})", True)
         self.report["event_filters"] = counts
+        if census_shape is not None:
+            self.report["event_filter_census_shape"] = census_shape
         found = [k for k, v in counts.items() if v.get("found")]
+        label_matched = [k for k, v in counts.items()
+                         if v.get("found")
+                         and v.get("found_via")
+                         != "positional_chip_row"]
         self.verdict("event_filters",
-                     "proved" if len(found) >= 4 else "partial",
-                     {"found": found})
-        # Back to All, then Refresh top action.
+                     "proved" if len(label_matched) >= 4
+                     else "partial",
+                     {"found": found,
+                      "label_matched": label_matched,
+                      "health_gate_healthy": gate["healthy"],
+                      "census_shape_recorded":
+                          census_shape is not None})
+        # Back to All (scroll the chip row back if needed), then the
+        # Refresh top action through the guarded tap.
         _s, nodes, _r = self.back_to_home()
-        node, _m = self.find_node(nodes, [r"^all$"], prefer="top")
+        node, _m, _via = self._find_filter_chip(nodes, "All")
+        if node is None:
+            rows = self._chip_row_candidates(nodes)
+            if rows:
+                width, _height = self._display_size(nodes)
+                row = rows[0]
+                y = row["y"] + row["h"] // 2
+                self._swipe(width * 0.25, y, width * 0.82, y,
+                            duration_ms=300, settle_s=1.8)
+                _pre, nodes, _c = self.dump_screen(
+                    "pre:filter-all-scrollback", context="app",
+                    record_screen=False)
+                node, _m, _via = self._find_filter_chip(nodes, "All")
         if node is not None:
             self.tap_node(node, settle_s=2.0)
-        screen, nodes, matched = self.goto(
-            [r"^refresh$"], "home-after-refresh", context="app",
-            prefer="top", action="tap Refresh top action")
+        _pre, nodes, _c = self.dump_screen(
+            "pre:refresh", context="app", record_screen=False)
+        refreshed = self._tap_refresh(nodes)
+        screen = None
+        if refreshed:
+            screen, nodes, _c = self.dump_screen(
+                "home-after-refresh", context="app")
+            self.edge("home-after-refresh",
+                      "tap Refresh top action", True,
+                      f"top={screen.get('top_activity')}")
+        else:
+            self.edge("home-after-refresh",
+                      "tap Refresh top action", False,
+                      "no guarded Refresh affordance")
         self.verdict("refresh_action",
-                     "proved" if matched else "not_found",
+                     "proved" if refreshed else "not_found",
                      {"rows_after": (screen or {}).get(
-                         "controls", {}).get("row_candidates")})
-        return {"filters_found": found, "refresh": bool(matched)}
+                         "controls", {}).get("row_candidates"),
+                      "node_count_after": (screen or {}).get(
+                          "node_count")})
+        return {"filters_found": found,
+                "filters_label_matched": label_matched,
+                "refresh": refreshed}
 
     def event_card_boundary(self):
         """Probe event-card shape WITHOUT tapping a card (a card tap
         may start catalogue playback / an ad gate). Only an explicit
         detail/info affordance inside a card is tapped."""
-        self.back_to_home()
+        self.ensure_healthy_home("event-card")
         _pre, nodes, _c = self.dump_screen(
             "pre:event-card-probe", context="app", record_screen=False)
         rows = self._row_candidates(nodes)
@@ -1510,21 +2232,101 @@ class Runner:
         self.back_to_home()
         return shape
 
+    def _find_search_field(self, nodes):
+        """Real text-entry field only: EditText / SearchView /
+        AutoCompleteTextView, or a focused node whose rid/hint says
+        search. Returns (node, kind) or (None, None). A merely
+        search-labelled bar is NOT a field -- typing is gated on
+        this, so keystrokes can never land on a catalogue screen."""
+        tiers = []
+        for node in nodes:
+            if node["package"] != self.package or not node["enabled"]:
+                continue
+            if not bounds_center(node["bounds"]):
+                continue
+            cls = node["class_tail"]
+            rid = node["rid_tail"].lower()
+            hint = norm_label(node["text"] or node["desc"])
+            if cls in ("EditText", "TextInputEditText",
+                       "AutoCompleteTextView"):
+                tiers.append((0, node, "edit_text"))
+            elif "SearchView" in cls:
+                tiers.append((1, node, "search_view"))
+            elif node["focused"] and (
+                    "search" in rid or "query" in rid
+                    or "search" in hint):
+                tiers.append((2, node, "focused_search_node"))
+            elif node["focusable"] and ("search" in rid
+                                        or "query" in rid) \
+                    and cls not in ("Button", "ImageButton",
+                                    "ImageView", "TextView"):
+                tiers.append((3, node, "focusable_search_rid"))
+        if not tiers:
+            return None, None
+        tiers.sort(key=lambda item: item[0])
+        return tiers[0][1], tiers[0][2]
+
     def explore_search(self):
-        self.back_to_home()
+        _s, _n, gate = self.ensure_healthy_home("search")
         screen, nodes, matched = self.goto(
-            [r"search channels", r"^search$"], "search-open",
-            context="app", prefer="top",
+            [r"search channels", r"^search$", r"search"],
+            "search-open", context="app", prefer="top",
             action="tap Search Channels top action")
         if matched is None:
+            self.report["search"] = {
+                "found": False,
+                "health_gate_healthy": gate["healthy"]}
             self.verdict("search", "not_found")
             return {"ok": False, "found": False}
-        edits = [n for n in nodes if n["class_tail"] == "EditText"
-                 and n["package"] == self.package]
-        record = {"found": True, "edit_fields_on_open": len(edits),
-                  "query_shape": "harmless sport word"}
-        if edits:
-            self.tap_node(edits[0], settle_s=1.5)
+        record = {"found": True,
+                  "health_gate_healthy": gate["healthy"],
+                  "query_shape": "harmless sport word",
+                  "field_wait_attempts": 0}
+        # CI 50059339312: search tap found, no EditText on the first
+        # census. Wait longer (bounded re-dumps); if only a
+        # search-labelled bar appeared, tap it once to focus, then
+        # re-check. Type ONLY into a real field.
+        field, field_kind = self._find_search_field(nodes)
+        bar_tapped = False
+        for attempt in range(5):
+            if field is not None:
+                break
+            record["field_wait_attempts"] = attempt + 1
+            time.sleep(2.5)
+            _s, nodes, _c = self.dump_screen(
+                "search-field-wait", context="app",
+                record_screen=False)
+            field, field_kind = self._find_search_field(nodes)
+            if field is None and not bar_tapped:
+                bar, _m = self.find_node(
+                    nodes, [r"search channels", r"^search$",
+                            r"search"], prefer="top")
+                width, height = self._display_size(nodes)
+                bt = bounds_tuple(bar["tap_bounds"]) if bar else None
+                if bt and bt[1] < height * 0.3 \
+                        and (bt[3] - bt[1]) <= 280:
+                    bar_tapped = True
+                    record["search_bar_tapped_to_focus"] = True
+                    self.tap_node(bar, settle_s=2.0)
+                    _s, nodes, _c = self.dump_screen(
+                        "search-field-after-bar-tap", context="app",
+                        record_screen=False)
+                    field, field_kind = self._find_search_field(nodes)
+        record["edit_fields_on_open"] = sum(
+            1 for n in nodes if n["class_tail"] == "EditText"
+            and n["package"] == self.package)
+        if field is not None:
+            record["field_kind"] = field_kind
+            record["field_shape"] = {
+                "class_tail": field["class_tail"],
+                "rid_tail": field["rid_tail"]
+                if SAFE_NAME_RE.match(field["rid_tail"] or "")
+                else None,
+                "focused": field["focused"],
+                "hint_safe_label": emit_label(
+                    field["text"] or field["desc"], "form"),
+            }
+            self.tap_node(field, settle_s=1.5)
             record["typed"] = self.type_text(SEARCH_QUERY)
             time.sleep(3)
             screen, nodes, _c = self.dump_screen(
@@ -1540,7 +2342,10 @@ class Runner:
                       "result count shape only")
         else:
             record["typed"] = False
-            record["note"] = "no EditText after tapping search"
+            record["note"] = ("no EditText/SearchView/focused search "
+                              "field after bounded wait; nothing "
+                              "typed")
+            record["census_shape"] = self._labels_census_shape(nodes)
         self.report["search"] = record
         self.verdict("search",
                      "proved" if record.get("typed") else "partial",
@@ -1549,7 +2354,7 @@ class Runner:
         return record
 
     def open_favourites(self, label):
-        self.back_to_home()
+        self.ensure_healthy_home("favourites")
         screen, nodes, matched = self.goto(
             [r"favourite channels", r"^favourites?$", r"^favorites?$"],
             label, context="app", prefer="top",
@@ -1586,7 +2391,7 @@ class Runner:
         list; long-press a channel row for the favourite menu (row
         itself never tapped)."""
         result = {}
-        self.back_to_home()
+        self.ensure_healthy_home("sports-categories")
         screen, nodes, matched = self.goto(
             [r"^sports$"], "sports-tab", context="app",
             prefer="bottom", action="tap Sports bottom tab")
@@ -1865,14 +2670,109 @@ class Runner:
             self.back()   # keyboard first, then dialog
         return "back_bounded"
 
-    def open_playlists(self, label="playlists-home"):
-        self.back_to_home()
+    def _goto_via_drawer(self, patterns, label, context, action):
+        """Drawer route with bounded drawer scrolls (item may sit
+        below the fold). Returns (screen, nodes, matched, detail)."""
+        detail = {"drawer_method": None, "drawer_scrolls": 0}
         _ds, dnodes, method = self.open_drawer()
+        detail["drawer_method"] = method
         if not method:
-            return None, dnodes, None
-        return self.goto([r"^playlists(/iptv)?$", r"^iptv$"], label,
-                         context="playlists", from_nodes=dnodes,
-                         action="drawer Playlists/IPTV")
+            return None, dnodes, None, detail
+        node, _m = self.find_node(dnodes, patterns, prefer="small")
+        while node is None and detail["drawer_scrolls"] < 2:
+            width, height = self._display_size(dnodes)
+            self._swipe(width * 0.39, height * 0.62,
+                        width * 0.39, height * 0.29,
+                        duration_ms=350, settle_s=1.5)
+            detail["drawer_scrolls"] += 1
+            _s, dnodes, _c = self.dump_screen(
+                "drawer-scroll-search", context="drawer",
+                record_screen=False)
+            node, _m = self.find_node(dnodes, patterns,
+                                      prefer="small")
+        if node is None:
+            return None, dnodes, None, detail
+        screen, nodes, matched = self.goto(
+            patterns, label, context=context, from_nodes=dnodes,
+            action=action)
+        return screen, nodes, matched, detail
+
+    def open_playlists(self, label="playlists-home"):
+        """Playlists via drawer items once the drawer opens (health
+        gate + multi-strategy drawer + drawer scroll), then via the
+        overflow menu, then a direct home affordance. Route tried/
+        taken is recorded; branch submissions stay legal-test-only
+        and Xtream stays credential-free (unchanged)."""
+        patterns = [r"^playlists(/iptv)?$", r"^my playlists$",
+                    r"^playlist$", r"^iptv$", r"playlists"]
+        route = {"label": label, "routes_tried": []}
+        _s, _n, gate = self.ensure_healthy_home("playlists")
+        route["health_gate_healthy"] = gate["healthy"]
+        screen, nodes, matched, detail = self._goto_via_drawer(
+            patterns, label, "playlists", "drawer Playlists/IPTV")
+        route["routes_tried"].append(
+            {"route": "drawer", "found": matched is not None,
+             **detail})
+        if matched is not None:
+            route["route_taken"] = "drawer"
+            self.playlists_route = route
+            self.report.setdefault(
+                "playlists_route_attempts", []).append(route)
+            return screen, nodes, matched
+        # Overflow / menu route.
+        _s, _n, _gate = self.ensure_healthy_home("playlists-menu")
+        _os, onodes, omethod = self._open_overflow_menu(
+            "playlists-overflow-menu")
+        route["routes_tried"].append(
+            {"route": "overflow", "overflow_method": omethod,
+             "found": False})
+        if omethod:
+            node, _m = self.find_node(onodes, patterns,
+                                      prefer="small")
+            if node is not None:
+                screen, nodes, matched = self.goto(
+                    patterns, label, context="playlists",
+                    from_nodes=onodes,
+                    action="overflow Playlists/IPTV")
+                route["routes_tried"][-1]["found"] = \
+                    matched is not None
+                if matched is not None:
+                    route["route_taken"] = "overflow"
+                    self.playlists_route = route
+                    self.report.setdefault(
+                        "playlists_route_attempts", []).append(route)
+                    return screen, nodes, matched
+            self.back()
+        # Direct home affordance (guarded: never a catalogue row).
+        _s, nodes, _gate = self.ensure_healthy_home("playlists-home")
+        width, height = self._display_size(nodes)
+        node, matched_label = self.find_node(nodes, patterns,
+                                             prefer="top")
+        bt = bounds_tuple(node["tap_bounds"]) if node else None
+        direct_ok = bool(bt and (bt[2] - bt[0]) <= width * 0.6
+                         and (bt[3] - bt[1]) <= 240
+                         and bt[3] < height * 0.85)
+        route["routes_tried"].append(
+            {"route": "direct_home", "found": direct_ok})
+        if direct_ok:
+            self.tap_node(node, settle_s=3.0)
+            screen, nodes, _c = self.dump_screen(
+                label, context="playlists")
+            self.edge(label, "direct home Playlists affordance",
+                      True, f"top={screen.get('top_activity')}")
+            route["route_taken"] = "direct_home"
+            self.playlists_route = route
+            self.report.setdefault(
+                "playlists_route_attempts", []).append(route)
+            return screen, nodes, matched_label or "playlists"
+        route["route_taken"] = None
+        route["census_shape"] = self._labels_census_shape(nodes)
+        self.playlists_route = route
+        self.report.setdefault(
+            "playlists_route_attempts", []).append(route)
+        self.edge(label, "open playlists (drawer/overflow/direct)",
+                  False, "no route reached playlists")
+        return None, nodes, None
 
     def _open_add_dialog(self, label):
         _pre, nodes, _c = self.dump_screen(
@@ -2009,6 +2909,8 @@ class Runner:
         record = {}
         screen, _nodes, matched = self.open_playlists()
         record["reachable"] = matched is not None
+        record["route"] = self.playlists_route
+        record["drawer_strategy"] = self.last_drawer_strategy
         if matched is None:
             self.verdict("playlists", "not_found", record)
             self.report["playlists"] = record
@@ -2143,9 +3045,15 @@ class Runner:
                 for item in items]
 
     def explore_drawer(self):
+        # Explicit re-check before the drawer leg (open_drawer also
+        # gates): CI 50059339312 reached the drawer on a degraded
+        # 34-node screen and every downstream leg inherited it.
+        _s, _n, gate = self.ensure_healthy_home("drawer-leg")
         items, _screen, _nodes = self._enumerate_drawer()
         record = {"items_enumerated": self._public_items(items),
-                  "item_results": []}
+                  "item_results": [],
+                  "health_gate_healthy": gate["healthy"],
+                  "drawer_strategy": self.last_drawer_strategy}
         if not items:
             self.verdict("drawer", "not_found", record)
             self.report["drawer"] = record
@@ -2432,16 +3340,25 @@ class Runner:
             self.verdict("settings", "proved",
                          {"via": "drawer item"})
             return {"present": True, "via": "drawer"}
-        self.back_to_home()
-        _pre, nodes, _c = self.dump_screen(
-            "pre:settings-overflow", context="app",
-            record_screen=False)
-        node, _m = self.find_node(nodes, [r"more options"],
-                                  prefer="top")
-        if node is not None:
-            self.tap_node(node)
-            screen, onodes, _c = self.dump_screen(
-                "overflow-menu", context="menu")
+        # Drawer may not have enumerated (or Settings sits below the
+        # fold): retry the drawer route with scrolls, then overflow.
+        _s, _n, gate = self.ensure_healthy_home("settings")
+        screen, nodes, matched, detail = self._goto_via_drawer(
+            [r"^settings$"], "settings-drawer", "settings",
+            "drawer Settings")
+        if matched is not None:
+            result = self._explore_settings(nodes)
+            self.report["settings_drawer"] = result
+            self.verdict("settings", "proved",
+                         {"via": "drawer item (scroll search)",
+                          "drawer_detail": detail})
+            self.back_to_home()
+            return {"present": True, "via": "drawer",
+                    "drawer_detail": detail}
+        _s, _n, _gate = self.ensure_healthy_home("settings-menu")
+        _os, onodes, omethod = self._open_overflow_menu(
+            "settings-overflow-menu")
+        if omethod:
             snode, _sm = self.find_node(onodes, [r"^settings$"],
                                         prefer="small")
             if snode is not None:
@@ -2451,53 +3368,126 @@ class Runner:
                 result = self._explore_settings(snodes)
                 self.report["settings_overflow"] = result
                 self.verdict("settings", "proved",
-                             {"via": "overflow menu"})
+                             {"via": "overflow menu",
+                              "overflow_method": omethod})
                 self.back_to_home()
                 return {"present": True, "via": "overflow"}
             self.back()
         self.verdict("settings", "absent",
-                     {"note": "no Settings in drawer or overflow; "
-                              "drawer toggles are the settings shape"})
+                     {"note": "no Settings in drawer (scroll "
+                              "searched) or overflow; drawer "
+                              "toggles are the settings shape",
+                      "health_gate_healthy": gate["healthy"],
+                      "drawer_detail": detail,
+                      "overflow_method": omethod})
         self.back_to_home()
         return {"present": False}
 
 
     # -- rotation / PiP (legal stream) / persistence ----------------------
 
+    def _orientation_shape(self):
+        """Display/window orientation SHAPE from dumpsys: rotation
+        integers and orientation words only, no window titles."""
+        shape = {}
+        win = self.shell("dumpsys window windows", timeout=20)["stdout"]
+        for key, pattern in (
+                ("m_rotation", r"mRotation=(\d+)"),
+                ("rotation", r"\brotation=(\d+)"),
+                ("m_orientation", r"mOrientation=([A-Za-z_]+)"),
+                ("orientation", r"\borientation=(\d+)"),
+                ("display_rotation",
+                 r"DisplayRotation[^\n]*?rotation=(\d+)"),
+                ("user_rotation_locked",
+                 r"mUserRotationMode=(\d+)")):
+            values = re.findall(pattern, win)
+            if values:
+                shape[key] = values[:4]
+        disp = self.shell("dumpsys display", timeout=20)["stdout"]
+        for key, pattern in (
+                ("display_m_rotation", r"mRotation=(\d+)"),
+                ("display_orientation",
+                 r"mOrientation=([A-Za-z_]+)")):
+            values = re.findall(pattern, disp)
+            if values:
+                shape[key] = values[:4]
+        wm = self.shell("wm user-rotation", timeout=15)
+        shape["wm_user_rotation_rc"] = wm["rc"]
+        shape["wm_user_rotation"] = cap(
+            (wm["stdout"] + wm["stderr"]).strip().splitlines()[0], 80) \
+            if (wm["stdout"] + wm["stderr"]).strip() else None
+        rotations = [int(v) for key in ("m_rotation", "rotation",
+                                        "display_rotation",
+                                        "display_m_rotation")
+                     for v in shape.get(key, []) if v.isdigit()]
+        shape["landscape_rotation_seen"] = any(
+            v in (1, 3) for v in rotations)
+        return shape
+
     def explore_rotation(self):
-        self.back_to_home()
-        record = {}
+        """Landscape via BOTH wm user-rotation lock and settings
+        user_rotation (settings alone left bounds unchanged in CI
+        50059339312), verified by bounds AND dumpsys window
+        orientation shape; original values restored after. If the
+        display rotates but app bounds stay portrait, that is the
+        finding (app portrait lock), recorded as partial."""
+        _s, _n, gate = self.ensure_healthy_home("rotation")
+        record = {"health_gate_healthy": gate["healthy"]}
         orig_accel = self.shell(
             "settings get system accelerometer_rotation",
             timeout=15)["stdout"].strip()
         orig_rot = self.shell(
             "settings get system user_rotation", timeout=15
         )["stdout"].strip()
-        record["original"] = {"accelerometer_rotation": orig_accel,
-                              "user_rotation": orig_rot}
+        record["original"] = {
+            "accelerometer_rotation": orig_accel,
+            "user_rotation": orig_rot,
+            "orientation_shape": self._orientation_shape()}
+        record["attempts"] = []
         try:
             self.shell("settings put system accelerometer_rotation 0",
                        timeout=15)
-            self.shell("settings put system user_rotation 1",
-                       timeout=15)
-            time.sleep(3)
-            screen, nodes, _c = self.dump_screen(
-                "home-landscape", context="app")
-            bounds = [bounds_tuple(n["bounds"]) for n in nodes
-                      if bounds_tuple(n["bounds"])]
-            max_x = max((b[2] for b in bounds), default=0)
-            max_y = max((b[3] for b in bounds), default=0)
-            record["landscape"] = {
-                "max_bounds_x": max_x, "max_bounds_y": max_y,
-                "is_landscape": max_x > max_y,
-                "top_activity": screen.get("top_activity"),
-                "known_labels": screen.get("known_labels", [])[:20],
-                "row_candidates": screen.get("controls", {}).get(
-                    "row_candidates"),
-                "home_tabs_visible": self.home_visible(nodes),
-            }
-            self.edge("home-landscape", "rotate to landscape", True)
+            for rotation in (1, 3):
+                wm_lock = self.shell(
+                    f"wm user-rotation lock {rotation}", timeout=15)
+                put = self.shell(
+                    f"settings put system user_rotation {rotation}",
+                    timeout=15)
+                time.sleep(3.5)
+                screen, nodes, _c = self.dump_screen(
+                    f"home-landscape-rot{rotation}", context="app")
+                bounds = [bounds_tuple(n["bounds"]) for n in nodes
+                          if bounds_tuple(n["bounds"])]
+                max_x = max((b[2] for b in bounds), default=0)
+                max_y = max((b[3] for b in bounds), default=0)
+                attempt = {
+                    "rotation": rotation,
+                    "wm_lock_rc": wm_lock["rc"],
+                    "settings_put_rc": put["rc"],
+                    "max_bounds_x": max_x, "max_bounds_y": max_y,
+                    "bounds_landscape": max_x > max_y,
+                    "orientation_shape": self._orientation_shape(),
+                    "top_activity": screen.get("top_activity"),
+                    "known_labels":
+                        screen.get("known_labels", [])[:20],
+                    "row_candidates": screen.get("controls", {}).get(
+                        "row_candidates"),
+                    "home_tabs_visible": self.home_visible(nodes),
+                }
+                attempt["is_landscape"] = bool(
+                    attempt["bounds_landscape"]
+                    or attempt["orientation_shape"].get(
+                        "landscape_rotation_seen"))
+                record["attempts"].append(attempt)
+                record["landscape"] = attempt
+                if attempt["bounds_landscape"]:
+                    break
+            self.edge("home-landscape", "rotate to landscape",
+                      bool(record.get("landscape", {}).get(
+                          "is_landscape")))
         finally:
+            free = self.shell("wm user-rotation free", timeout=15)
+            record["restore"] = {"wm_free_rc": free["rc"]}
             self.shell(
                 "settings put system user_rotation "
                 f"{orig_rot if orig_rot.isdigit() else '0'}",
@@ -2506,7 +3496,7 @@ class Runner:
                 "settings put system accelerometer_rotation "
                 f"{orig_accel if orig_accel.isdigit() else '1'}",
                 timeout=15)
-            time.sleep(2.5)
+            time.sleep(3)
         screen, nodes, _c = self.dump_screen("home-portrait-restored",
                                              context="app")
         bounds = [bounds_tuple(n["bounds"]) for n in nodes
@@ -2515,11 +3505,29 @@ class Runner:
             "max_bounds_x": max((b[2] for b in bounds), default=0),
             "max_bounds_y": max((b[3] for b in bounds), default=0),
             "home_tabs_visible": self.home_visible(nodes),
+            "orientation_shape": self._orientation_shape(),
+            "settings_user_rotation_after": self.shell(
+                "settings get system user_rotation",
+                timeout=15)["stdout"].strip(),
+            "settings_accelerometer_after": self.shell(
+                "settings get system accelerometer_rotation",
+                timeout=15)["stdout"].strip(),
         }
+        landscape = record.get("landscape", {})
+        if landscape.get("bounds_landscape"):
+            status = "proved"
+        elif landscape.get("is_landscape"):
+            status = "display_rotated_app_bounds_portrait"
+        else:
+            status = "partial"
+        record["verdict_note"] = (
+            "bounds landscape" if status == "proved" else
+            "display rotation seen in dumpsys but app bounds stayed "
+            "portrait (app portrait lock shape)"
+            if status != "partial" else
+            "neither bounds nor dumpsys orientation rotated")
         self.report["rotation"] = record
-        self.verdict("rotation",
-                     "proved" if record.get("landscape", {}).get(
-                         "is_landscape") else "partial", record)
+        self.verdict("rotation", status, record)
         return record
 
     def explore_legal_playback_pip(self):
@@ -3253,16 +4261,42 @@ def render_md(report):
         lines.append(f"- {edge['from']} -> {edge['to']} "
                      f"[{edge['action']}] found={edge['found']} "
                      f"{edge.get('detail') or ''}")
+    lines += ["", "## Health gates / navigation robustness", ""]
+    for gate in report.get("health_gates", []):
+        final = gate.get("final") or {}
+        lines.append(
+            f"- {gate.get('label')}: healthy={gate.get('healthy')} "
+            f"actions={gate.get('actions')} "
+            f"final nodes={final.get('node_count')} "
+            f"app_nodes={final.get('app_node_count')} "
+            f"reasons={final.get('reasons')}")
+    for attempt in report.get("drawer_open_attempts", []):
+        lines.append(
+            f"- drawer open ({attempt.get('screen_label')}): "
+            f"method={attempt.get('method')} strategies="
+            f"{[(a.get('strategy'), a.get('verified')) for a in attempt.get('attempts', [])]}")
+    if report.get("event_filter_census_shape"):
+        lines.append(
+            "- event filter census shape (safe labels only): "
+            f"{report['event_filter_census_shape']}")
+    lines.append(f"- event filters: {report.get('event_filters')}")
+    lines.append(f"- search field: "
+                 f"{(report.get('search') or {}).get('field_kind')} "
+                 f"typed={(report.get('search') or {}).get('typed')}")
+    lines.append(f"- rotation: {report.get('rotation')}")
     drawer = report.get("drawer", {})
     lines += ["", "## Drawer items", "",
-              f"Enumerated: {[i.get('label') for i in drawer.get('items_enumerated', [])]}"]
+              f"Strategy: {drawer.get('drawer_strategy')}; "
+              f"enumerated: {[i.get('label') for i in drawer.get('items_enumerated', [])]}"]
     for result in drawer.get("item_results", []):
         lines.append(f"- {result.get('label')}: tapped="
                      f"{result.get('tapped')} top="
                      f"`{result.get('resulting_top_activity')}` "
                      f"boundary={result.get('boundary')}")
     playlists = report.get("playlists", {})
-    lines += ["", "## Playlists", ""]
+    lines += ["", "## Playlists", "",
+              f"Reachable: {playlists.get('reachable')}; "
+              f"route: {playlists.get('route')}"]
     for kind in ("m3u_url", "manual_stream", "xtream_form",
                  "file_option"):
         branch = playlists.get(kind, {})

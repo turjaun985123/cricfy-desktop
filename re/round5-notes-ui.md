@@ -352,6 +352,100 @@ still stand (ads, support-ad, encrypted config, anti-tamper,
 self-update via config URL: not cloned). This slice only fills the
 behaviour-shape blanks above.
 
+## Fix round after CI 50059339312 (ui5.py only)
+
+CI evidence (phone job SUCCESS): cold launch proved; home after
+Refresh 162 nodes / 8 rows; search tap found but no EditText;
+Sports/Categories tabs proved; favourites empty proved; legal
+playback + PiP proved; storage proved (27 files; prefs 3 files,
+key counts 3/13/4; sqlite 2 DBs, table counts 7/2). Gaps:
+`event_filters found=[]`, drawer open `found=false`
+(`top_left_icon_shape`; that screen had only 34 nodes vs 162 on
+home — degraded/post-dynamic state), `playlists reachable=false`,
+settings absent, rotation partial (bounds unchanged), initial home
+was the launcher (34 nodes) until Refresh.
+
+Changes (navigation robustness only; boundary, redact4 gate,
+timeouts and exit contract unchanged; nothing run locally):
+
+- **Pre-navigation health gate** (`ensure_healthy_home`): healthy =
+  app package on top + bottom tabs visible + ≥50 app-package nodes
+  (proved home 162 nodes; launcher/degraded 34) + no drawer/overlay.
+  Launcher/degraded → relaunch + settle + guarded Refresh tap,
+  bounded to 2 recovery rounds; merely off-home → back home first.
+  Runs at cold-launch home, filters, event-card, search,
+  favourites, sports/categories, playlists, drawer leg (explicit
+  re-check), settings and rotation, and inside `open_drawer`.
+  Every gate lands in `health_gates[]` (checks/actions/final).
+- **Drawer**: verified strategies in order — (1) left-edge swipe
+  from x=0 to 62% width at mid-height, (2) hamburger content-desc
+  variants (`open navigation drawer`/`open drawer`/`main menu`/
+  `open menu`/`menu`/`hamburger`) then resource-id-tail shape
+  (drawer/hamburger/nav-menu/menu-icon/navigation), toolbar-zone
+  guarded, (3) top-left clickable nodes by bounds (≤3 candidates,
+  known top actions excluded). Each attempt is verified by drawer
+  item labels appearing (≥2 strong labels — Playlists/IPTV, Network
+  Stream, Telegram, Exit, Update App, Floating Player, scores,
+  low-quality — or ≥4 drawerish); failed strategies recover to a
+  healthy home before the next. Winning strategy recorded in
+  `drawer_open_attempts[]`, `drawer.drawer_strategy` and the
+  navigation edge. Edge swipe is horizontal-only, never a row tap.
+- **Event filters**: text/content-desc variant matching
+  (case-insensitive, count suffixes stripped, `Filter: Live`-style
+  descs; All/Live/Today/Finished/Tomorrow/Upcoming/Recent variant
+  sets) inside a hard chip guard — tap bounds chip-sized
+  (≤45% width, 32–220 px tall, upper screen, not bottom-tab zone) —
+  so a `Live` badge inside an event card (tap ancestor = the card)
+  can never be tapped. Horizontal chip-row heuristic: scrollable
+  upper-screen row detection, swipe the row to reveal off-screen
+  chips (≤2, retry), and a canonical-order positional fallback
+  (≥4 chips, not a sport-category row, no chip already
+  label-matched to another filter) recorded as
+  `found_via: positional_chip_row` and excluded from the `proved`
+  count (≥4 label-matched required). Still-not-found records
+  `event_filter_census_shape`: safe labels only (known/category
+  verbatim, unknowns as category counts), top clickables shape and
+  chip-row shape. Refresh now uses the same guarded tap.
+- **Search**: after the tap, bounded longer wait (5 × 2.5 s
+  re-dumps), one tap on a search-labelled bar to focus if present,
+  field search across EditText/TextInputEditText/
+  AutoCompleteTextView, SearchView class, focused search node and
+  focusable search-rid node. Typing only into a real field
+  (`field_kind`/`field_shape` recorded); otherwise nothing typed
+  and a safe-labels census shape is recorded.
+- **Playlists**: drawer route first (multi-strategy drawer +
+  ≤2 drawer scrolls, expanded label variants), then overflow menu
+  (content-desc variants, then top-right clickable bounds,
+  verified by menu labels), then a guarded direct-home affordance.
+  Route tried/taken recorded (`playlists.route`,
+  `playlists_route_attempts[]`); unreachable records a census
+  shape. Branch submissions unchanged: legal-test-only M3U/manual,
+  Xtream fields censused with no credentials and no submit.
+  Settings presence uses the same drawer-scroll + overflow routes.
+- **Rotation**: `wm user-rotation lock 1` (then 3 if bounds stay
+  portrait) plus `settings put system user_rotation`, verified by
+  bounds and dumpsys window/display orientation shape
+  (`_orientation_shape`: rotation integers/orientation words only).
+  Restore: `wm user-rotation free` + original settings values,
+  verified in `portrait_restored`. Display-rotated-but-app-portrait
+  is its own verdict (`display_rotated_app_bounds_portrait` — app
+  portrait-lock shape), distinct from no rotation at all.
+- `ui5.md` gains a health-gates/navigation-robustness section
+  (gate outcomes, drawer strategy per open, filter census shape,
+  search field kind, rotation record, playlists route).
+
+Remaining risk: all of this is still unproven until CI runs it —
+no local execution per workspace law. Specific unknowns: whether
+the edge swipe opens the drawer vs switching a ViewPager tab (the
+hamburger/bounds strategies and health recovery are the net);
+whether filter chips carry any text/desc at all (positional
+fallback + census shape are the evidence either way); whether
+search opens a field on a longer wait or is a filter-as-you-type
+bar with no EditText; whether the app portrait-locks (rotation
+verdict now separates that from a failed rotation request); health
+gate adds dumps/launches, so worst-case leg time grows — soft
+deadline still skips optional legs and storage still runs last.
+
 ## Honest limits
 
 - Hierarchy text only: custom-drawn/Canvas/WebView content with no

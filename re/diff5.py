@@ -466,6 +466,8 @@ def residual_scan(text, allowed_digests, allowed_hosts):
     scan["allowlisted_host_occurrences"] = host_hits
     adjusted = dict(scan)
     adjusted["long_hex"] = max(0, scan["long_hex"] - digest_hits)
+    # SHA-256 hex also matches the long_base64 pattern; same allowlist.
+    adjusted["long_base64"] = max(0, scan["long_base64"] - digest_hits)
     adjusted["bare_host"] = max(0, scan["bare_host"] - host_hits)
     adjusted["url"] = scan["url"]  # provenance is host+shape, never a URL
     adjusted["total"] = sum(adjusted[k] for k in

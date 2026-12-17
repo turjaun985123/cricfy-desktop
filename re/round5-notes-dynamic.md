@@ -279,3 +279,120 @@ Mirror the round-4 `runtime-dynamic` job; the dynamic leg becomes:
   attach behaviour on this emulator image, native-method hook
   replacement on d/e/f, `am profile` profileable refusal,
   simpleperf stat flag shape on API 34.
+
+## Fix round — CI 50059339312 (dynamic census failed, job green)
+
+Evidence: frida-server 16.7.19 started (pid present) and
+enumerated, then the **control attach to `sleep` returned
+ServerNotRunningError** — the server died on first attach. The app
+then launched (`am start -W` TotalTime 3709 ms) and died ~2 s into
+settle; immediately after, activity/input/window services were
+gone ("Can't find service") for the immediate attempt and every
+fallback (monkey rc 252/253, ART/strace/simpleperf all
+`launch_failed`). Later in the **same boot** ui5.py launched the
+app fine (cold 3237 ms). Logcat keyword categories:
+native_datastore 110, root_emulator 95, network 92, crash 88,
+instrumentation 8.
+
+Ranked root-cause hypotheses:
+
+1. **frida-server crashes on the injection path on this emulator
+   image** (started + enumerated fine, died on attach to a benign
+   verified-shape process). Candidate mechanisms: SELinux/ptrace
+   refusal killing the server/helper, helper/agent extraction or
+   exec failure, or the nohup/adb-shell process-group coupling.
+   This is server mechanics, not app anti-tamper — the control
+   proved that much, which is what it was for.
+2. **Transient system_server collapse/restart** took the app down
+   ~2 s after launch and left services missing for a window;
+   everything after burned against dead services. The same-boot
+   ui5 success proves the app, root, emulator and the on-device
+   frida-server *file* do not by themselves kill the app, and that
+   services recover. What triggered the collapse (frida helper
+   remnants, memory pressure, emulator instability) is not
+   distinguishable from that run's evidence — the fix makes the
+   next run distinguish it.
+3. App self-exit on detecting a *running* frida-server process at
+   startup: weakened by (2)'s same-boot success, but the original
+   order (server started before launch, and left dead-but-present
+   after the control failure) could not exclude it. The new order
+   excludes it by construction.
+4. Control attach targeted a wrong pid (mis-parsed `$!`): no
+   positive evidence, but it would explain a system-wide collapse,
+   so it is now excluded by construction (comm check).
+
+Changes in `re/dynamic5.py` only (boundary unchanged: shape only,
+redact4 gate, timeouts everywhere, exit 0 with verdicts, exit 2
+only on hash gate):
+
+- **Server lifecycle**: binary pushed/chmod/`--version` once
+  (`frida_server_push`); **no server process exists while the app
+  launches/settles**. Control and each app attempt start a
+  **fresh instance** at attach time, reconnect the client device
+  handle, verify alive after 2 s + enumerate count, and stop it
+  after. Start modes rotate: `daemonize` (`-D`, timeout-bounded),
+  `nohup_loopback`, `nohup_default` (the failed shape),
+  `nohup_all`; labels only in output (listen addresses would trip
+  the IPv4 residual scan). A mode whose server **dies on attach is
+  blacklisted** for the run; a control-proven mode goes first for
+  app attempts. Control is retried **once on the next mode** if
+  the server dies on attach. `--frida-server` is now required for
+  the Frida route (no silent "try an already-running server");
+  without it the verdict is `frida_server_push failed` and
+  fallbacks still run.
+- **Order**: wait-for-services → stop any server → launch +
+  settle app → start fresh server → attach immediately.
+  Trade-off: the immediate window now attaches ~4–5 s after pid
+  (server start + enumerate) instead of ~1 s; still far earlier
+  than after-splash, and it buys the discrimination in (3).
+- **Death shape**: after any server death, app death in
+  settle/collect, or launch failure: bounded logcat tail
+  (`-t 1000`) + dmesg tail **category counts only** (frida-named,
+  avc-denied, signal/segv, ptrace, helper/agent,
+  permission-denied, system_server, zygote, oom/killed,
+  tombstone, services-missing), dmesg availability/rc/bytes shape
+  (text never emitted; unavailable is an expected shape), service
+  state, server pid presence. Stored as `failure_shape`.
+- **System-service guard**: `service check activity/window/input`
+  (servicemanager answers while system_server is down) polled in
+  a bounded recovery loop (≤90 s, deadline-capped) before the
+  census, each control round, each attempt, **each fallback
+  independently**, and the hierarchy launch; also after any death
+  that leaves services down. Every wait is recorded in
+  `system_services[]` (already-alive / recovered / polls / final
+  state) and summarised in the MD. **Monkey runs only if
+  `am start` fails AND services are alive**; wake/force-stop/
+  uiautomator/dumpsys are likewise skipped against dead services
+  instead of producing noise.
+- **Fallbacks recover**: each fallback launch waits for services,
+  ensures no frida-server is running, and **retries once** after a
+  launch/pid/settle failure (riding out a system_server restart),
+  so ART/strace/simpleperf are no longer all burned by one
+  transient collapse. ART profile refusal is discriminated
+  `unavailable_services_down` vs `unavailable_not_profileable`.
+- **Discriminated verdicts** (new): `launch_failed_services_down`,
+  `app_died_before_attach_services_down` vs
+  `app_died_before_attach` (services alive + no server running ⇒
+  app self-exit), `server_<verdict>` (start/connect/enumerate
+  failure with app/services liveness recorded),
+  `app_died_during_settle(_services_down)` for fallbacks;
+  attempt records carry `frida_server_running_at_launch`,
+  `server_mode`, `attach_status`, `server_died_on_attach`,
+  `services_alive_at_app_death`. `status_reason` names the
+  control verdict, attempt verdicts and blacklisted modes.
+- Control sleep pid is **comm-verified** (`/proc/<pid>/comm ==
+  sleep`) before attach; mismatch ⇒ no attach attempted.
+
+Reading the fix CI: control ok on any mode + census ⇒ done.
+Control dies on attach in every mode + failure_shape shows
+avc/ptrace/signal counts ⇒ server/injection mechanics on this
+image (next lever would be a different server version/image, a
+coordinator decision — pins unchanged here). App dies in settle
+with services alive and no server running ⇒ app self-exit on
+root/emulator/file presence. App dies with services down +
+system_server/zygote/oom shape ⇒ emulator collapse; the recovery
+waits should still salvage later attempts/fallbacks in the same
+run. Remaining risk: if frida-server 16.7.19 injection is
+fundamentally broken on this image, no start mode fixes it — the
+run then yields fallbacks + a clean discriminated verdict instead
+of a census. Unverified until CI; nothing was run locally.

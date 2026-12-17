@@ -2107,7 +2107,7 @@ def _hash_core_direct(data, elf, jni_entries, functions,
 def _strip_internal(obj):
     if isinstance(obj, dict):
         return {k: _strip_internal(v) for k, v in obj.items()
-                if not k.startswith("_")}
+                if not (isinstance(k, str) and k.startswith("_"))}
     if isinstance(obj, list):
         return [_strip_internal(v) for v in obj]
     return obj

@@ -1218,6 +1218,8 @@ def main(argv=None):
     digest_hits = sum((json_text + md_text).count(d) for d in restored)
     scan["allowlisted_digest_occurrences"] = digest_hits
     scan["long_hex"] = max(0, scan["long_hex"] - digest_hits)
+    # SHA-256 hex also matches the long_base64 pattern; same allowlist.
+    scan["long_base64"] = max(0, scan["long_base64"] - digest_hits)
     scan["total"] = sum(scan[k] for k in (
         "url", "ip", "long_hex", "jwt", "email", "token_assignment",
         "bare_host", "long_base64"))

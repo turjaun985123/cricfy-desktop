@@ -4,7 +4,29 @@
 Round 4 spawned the app under Frida and timed out at 21 s, with
 anti-instrumentation vs emulator friction undistinguished, and fell
 back to a logcat census: no crypto/network API census was obtained.
-Round 5 changes the route, not the boundary:
+Round 5 changes the route, not the boundary.
+
+Fix round (CI 50059339312): frida-server started and enumerated,
+then died on the control attach (ServerNotRunningError); the app
+launched (am start -W 3709 ms) and died ~2 s into settle, after
+which activity/input/window services were gone ("Can't find
+service") for the immediate attempt and every fallback (monkey
+rc 252/253), yet a later leg in the same boot launched the app
+fine (3237 ms). So: no frida-server process exists while the app
+launches/settles (started fresh, per attempt, only at attach
+time); the control attach runs on its own fresh server instance
+and is retried once on a different server start mode if the
+server dies on attach; server start modes rotate
+(daemonize / nohup-loopback / nohup-default / nohup-all) and a
+mode that dies on attach is never reused; every launch is
+preceded by a bounded wait-for-system-services recovery loop
+(`service check activity/window/input`, which talks to
+servicemanager and works while system_server is down); monkey
+runs only when am start fails AND services are alive; fallbacks
+each wait for service recovery independently, so a transient
+system_server restart no longer burns every remaining technique.
+Server/app death shape is captured as logcat/dmesg category
+counts only.
 
   1. ATTACH-after-launch instead of spawn. The app is launched
      normally (launcher intent via am, monkey fallback), then Frida
@@ -581,13 +603,106 @@ def ensure_installed(adb, steps, args, report):
     return installed
 
 
-def wake_device(adb):
+# --------------------------------------------------------------------------
+# System-service health. CI 50059339312: after the app died ~2 s
+# into settle, activity/input/window were gone ("Can't find
+# service") and every later attempt/fallback burned itself against
+# dead services (monkey rc 252/253); a later leg in the same boot
+# launched fine, i.e. system_server restarted and recovered.
+# `service check` talks to servicemanager directly, so it answers
+# truthfully while system_server itself is down -- unlike am/input/
+# wm/monkey, which need the very services that vanished.
+# --------------------------------------------------------------------------
+
+SERVICE_NAMES = ("activity", "window", "input")
+
+
+def service_state(adb):
+    """{name: True/False/None} from `service check <name>`; None
+    when the probe itself failed. No step spam: callers record."""
+    state = {}
+    for name in SERVICE_NAMES:
+        rc, out, _err, _secs, _error = run_cmd(
+            adb.argv("shell", f"service check {name}"), timeout=20)
+        text = out.strip().lower()
+        if rc != 0 or not text:
+            state[name] = None
+        elif "not found" in text:
+            state[name] = False
+        elif "found" in text:
+            state[name] = True
+        else:
+            state[name] = None
+    return state
+
+
+def services_alive(state):
+    return all(state.get(name) is True for name in SERVICE_NAMES)
+
+
+def wait_for_services(adb, steps, label, timeout=90, deadline=None,
+                      records=None):
+    """Bounded recovery loop before any launch. Returns True when
+    activity+window+input are all found. One step + one record per
+    wait, however many polls it took. Never waits past the soft
+    deadline (minus a small reserve so verdicts still get written).
+    """
+    started = time.time()
+    budget = max(0, min(timeout, 180))
+    if deadline is not None:
+        budget = min(budget, max(0, deadline - time.time() - 20))
+    initial = service_state(adb)
+    state = initial
+    polls = 1
+    while not services_alive(state) and time.time() - started < budget:
+        time.sleep(3)
+        state = service_state(adb)
+        polls += 1
+    alive = services_alive(state)
+    record = {
+        "label": label,
+        "alive": alive,
+        "already_alive": services_alive(initial),
+        "recovered": alive and not services_alive(initial),
+        "initial": initial,
+        "final": state,
+        "polls": polls,
+        "waited_seconds": round(time.time() - started, 1),
+        "budget_seconds": round(budget, 1),
+    }
+    if records is not None:
+        records.append(record)
+    steps.add(f"wait-for-services ({label})", alive,
+              time.time() - started,
+              {"already_alive": record["already_alive"],
+               "recovered": record["recovered"],
+               "polls": polls, "final": state})
+    return alive
+
+
+def wake_device(adb, services_ok=None):
+    """input/wm need the input/window services; firing them at dead
+    services only adds noise (and monkey-shaped failures)."""
+    if services_ok is None:
+        services_ok = services_alive(service_state(adb))
+    if not services_ok:
+        adb.steps.add("wake device", False, 0,
+                      {"skipped": "system services down"})
+        return False
     adb.shell("wake keyevent", "input keyevent KEYCODE_WAKEUP", timeout=20)
     adb.shell("dismiss keyguard", "wm dismiss-keyguard", timeout=20)
+    return True
 
 
-def force_stop(adb, package):
+def force_stop(adb, package, services_ok=None):
+    if services_ok is None:
+        services_ok = service_state(adb).get("activity") is True
+    if not services_ok:
+        adb.steps.add("am force-stop", False, 0,
+                      {"skipped": "activity service down"})
+        return False
     adb.shell("am force-stop", f"am force-stop {package}", timeout=30)
+    return True
 
 
 def resolve_launcher(adb, package):
@@ -611,39 +726,83 @@ def resolve_launcher(adb, package):
     return None, None
 
 
+def _launch_error_category(out, err):
+    text = (out + "\n" + err).lower()
+    if "can't find service" in text or "cant find service" in text \
+            or "cannot find service" in text:
+        return "services_down"
+    if "error" in text or "exception" in text:
+        return "am_error"
+    return None
+
+
 def launch_app(adb, package, component):
     """Normal launcher launch only. No taps, no deep links.
-    Returns (launched, method, total_time_ms)."""
+    Returns (launched, method, total_time_ms, detail). Monkey is a
+    fallback ONLY when am start fails AND system services are
+    alive: monkey itself needs activity/input, and against dead
+    services it just returns rc 252/253 (CI 50059339312) while
+    telling us nothing about the app."""
+    detail = {"am_attempted": component is not None,
+              "am_error_category": None,
+              "monkey_attempted": False,
+              "monkey_skipped_reason": None,
+              "monkey_rc": None,
+              "services_alive_before_monkey": None}
     if component:
-        rc, out, _err = adb.shell(
+        rc, out, err = adb.shell(
             "am start -W", f"am start -W -n {component}", timeout=60,
             detail_fn=lambda o, e, r: {
                 "status_complete": "Status: ok" in o or "Complete" in o,
+                "error_category": _launch_error_category(o, e),
                 "total_time_ms": (re.search(r"TotalTime:\s*(\d+)", o)
                                   or [None, None])[1]})
         total = re.search(r"TotalTime:\s*(\d+)", out)
-        if rc == 0 and "Error" not in out:
+        detail["am_rc"] = rc
+        detail["am_error_category"] = _launch_error_category(out, err)
+        if rc == 0 and "Error" not in out and \
+                detail["am_error_category"] is None:
             return True, "am start -W", \
-                int(total.group(1)) if total else None
+                int(total.group(1)) if total else None, detail
+    state = service_state(adb)
+    detail["services_alive_before_monkey"] = services_alive(state)
+    detail["services_before_monkey"] = state
+    if not detail["services_alive_before_monkey"]:
+        detail["monkey_skipped_reason"] = "system services down"
+        adb.steps.add("monkey launch", False, 0,
+                      {"skipped": "system services down",
+                       "services": state})
+        return False, "none_services_down", None, detail
+    detail["monkey_attempted"] = True
     rc, _out, _err = adb.shell(
         "monkey launch",
         f"monkey -p {package} -c android.intent.category.LAUNCHER 1",
         timeout=60)
-    return rc == 0, "monkey", None
+    detail["monkey_rc"] = rc
+    return rc == 0, "monkey", None, detail
 
 
 def settle(adb, package, seconds):
-    """Wait on home, polling liveness. Returns (alive, died_after)."""
+    """Wait on home, polling liveness. Returns
+    (alive, died_after_seconds, services_alive_at_death). The third
+    value discriminates app self-exit (services alive) from a
+    system_server collapse taking the app with it (services gone),
+    which is exactly the ambiguity CI 50059339312 left behind."""
     started = time.time()
     while time.time() - started < seconds:
         time.sleep(min(2.0, max(0.1, seconds - (time.time() - started))))
         if adb.pidof(package) is None:
-            return False, round(time.time() - started, 1)
-    return adb.pidof(package) is not None, None
+            return False, round(time.time() - started, 1), \
+                services_alive(service_state(adb))
+    alive = adb.pidof(package) is not None
+    return alive, None, (None if alive else
+                         services_alive(service_state(adb)))
 
 
 def dumpsys_shape(adb, package):
     shape = {}
+    if not services_alive(service_state(adb)):
+        return {"verdict": "unavailable_services_down"}
     _rc, out, _err = adb.shell(
         "dumpsys gfxinfo", f"dumpsys gfxinfo {package}", timeout=60)
     gfx = {}
@@ -683,21 +842,71 @@ def dumpsys_shape(adb, package):
 
 
 def stop_frida_server(adb, steps, quiet=False):
+    """Kill any server instance and wait until it is actually gone,
+    so the next launch/attach never races a dying server (or a
+    zombie holding the listen port)."""
     pid = adb.pidof(REMOTE_SERVER_NAME)
-    if pid:
-        adb.shell("frida-server kill", f"kill {pid}", timeout=20)
-    elif not quiet:
-        steps.add("frida-server kill", True, 0, {"pid_present": False})
+    if not pid:
+        if not quiet:
+            steps.add("frida-server kill", True, 0,
+                      {"pid_present": False})
+        return True
+    adb.shell("frida-server kill", f"kill {pid}", timeout=20)
+    deadline = time.time() + 5
+    while time.time() < deadline and adb.pidof(REMOTE_SERVER_NAME):
+        time.sleep(0.5)
+    if adb.pidof(REMOTE_SERVER_NAME):
+        adb.shell("frida-server kill -9",
+                  f"kill -9 {adb.pidof(REMOTE_SERVER_NAME)}", timeout=20)
+        deadline = time.time() + 5
+        while time.time() < deadline and adb.pidof(REMOTE_SERVER_NAME):
+            time.sleep(0.5)
+    gone = adb.pidof(REMOTE_SERVER_NAME) is None
+    steps.add("frida-server gone", gone, 0, {"pid_present": not gone})
+    return gone
 
 
-def start_frida_server(adb, steps, args, report):
+# Server start modes, tried in this order across fresh instances.
+# CI 50059339312 used nohup-default: the server started and
+# enumerated, then died on the first attach. A mode whose server
+# dies on attach is never reused in the same run; the next fresh
+# instance rotates to the next mode. Mode LABELS only are emitted
+# (listen addresses would trip the local IPv4 residual scan).
+#   daemonize:       frida-server -D (proper daemon, no shell
+#                    session/process-group coupling; `timeout`
+#                    bounds it if -D is unsupported or blocks)
+#   nohup_loopback:  explicit loopback listen (adb-forward path)
+#   nohup_default:   the original CI-50059339312 shape
+#   nohup_all:       explicit all-interfaces listen
+FRIDA_SERVER_MODES = ("daemonize", "nohup_loopback", "nohup_default",
+                      "nohup_all")
+
+
+def _frida_server_start_command(mode):
+    if mode == "daemonize":
+        return (f"timeout 10 {REMOTE_SERVER_PATH} -D "
+                ">/dev/null 2>&1 </dev/null; echo daemonize_rc=$?")
+    if mode == "nohup_loopback":
+        return (f"nohup {REMOTE_SERVER_PATH} -l 127.0.0.1:27042 "
+                ">/dev/null 2>&1 </dev/null & echo started")
+    if mode == "nohup_all":
+        return (f"nohup {REMOTE_SERVER_PATH} -l 0.0.0.0:27042 "
+                ">/dev/null 2>&1 </dev/null & echo started")
+    return (f"nohup {REMOTE_SERVER_PATH} >/dev/null 2>&1 "
+            "</dev/null & echo started")
+
+
+def push_frida_server(adb, steps, args, report):
+    """Push + chmod + --version ONCE. Starting is per-attach
+    (start_frida_server_instance): no server process exists while
+    the app launches/settles, and a server that died on one attach
+    is never the server the next attach talks to."""
     info = report["frida"]
     if not args.frida_server:
         steps.add("frida-server push", False, 0,
-                  error="no --frida-server supplied; trying any "
-                        "already-running server")
+                  error="no --frida-server supplied")
         info["server_supplied"] = False
-        return True
+        return False
     server = Path(args.frida_server)
     info["server_supplied"] = True
     info["server_basename"] = server.name
@@ -721,23 +930,129 @@ def start_frida_server(adb, steps, args, report):
     version = out.strip()
     info["server_version_on_device"] = (
         version if re.fullmatch(r"\d+\.\d+\.\d+", version) else None)
-    adb.shell(
-        "frida-server start",
-        f"nohup {REMOTE_SERVER_PATH} >/dev/null 2>&1 </dev/null & "
-        "echo started",
-        timeout=30)
-    deadline = time.time() + 20
+    info["server_version_match_expected"] = (
+        info["server_version_on_device"] == EXPECTED_FRIDA_VERSION)
+    return True
+
+
+def start_frida_server_instance(adb, steps, report, label, mode):
+    """Start ONE fresh server instance in `mode`; verify it is
+    still alive after a short settle (an instance that exits
+    during start is a different verdict from one that dies on
+    attach). Returns the instance record (also appended to
+    report['frida']['server_instances'])."""
+    started = time.time()
+    stop_frida_server(adb, steps, quiet=True)
+    rc, out, _err = adb.shell(
+        f"frida-server start ({label}/{mode})",
+        _frida_server_start_command(mode), timeout=30)
+    daemonize_rc = None
+    match = re.search(r"daemonize_rc=(\d+)", out)
+    if match:
+        daemonize_rc = int(match.group(1))
     pid = None
+    deadline = time.time() + 15
     while time.time() < deadline:
         pid = adb.pidof(REMOTE_SERVER_NAME)
         if pid:
             break
-        time.sleep(1)
-    info["server_pid_present"] = pid is not None
-    steps.add("frida-server running", pid is not None, 0,
+        time.sleep(0.5)
+    alive_after_settle = False
+    if pid:
+        time.sleep(2)
+        alive_after_settle = adb.pidof(REMOTE_SERVER_NAME) is not None
+    record = {
+        "label": label,
+        "mode": mode,
+        "start_rc": rc,
+        "daemonize_rc": daemonize_rc,
+        "pid_present": pid is not None,
+        "alive_after_2s_settle": alive_after_settle,
+        "seconds": round(time.time() - started, 2),
+    }
+    report["frida"].setdefault("server_instances", []).append(record)
+    report["frida"]["server_pid_present"] = alive_after_settle
+    steps.add(f"frida-server running ({label}/{mode})",
+              alive_after_settle, time.time() - started,
               {"pid_present": pid is not None,
-               "version_on_device": info["server_version_on_device"]})
-    return pid is not None
+               "alive_after_2s_settle": alive_after_settle,
+               "daemonize_rc": daemonize_rc})
+    return record
+
+
+# Death-shape categories: counts only, over a bounded logcat tail
+# and a bounded dmesg tail. Raw lines are never emitted (they can
+# carry paths/hosts); the shape is what discriminates SELinux/ptrace
+# refusal, native crash, OOM kill and system_server collapse.
+_FAILURE_SHAPE_CATEGORIES = {
+    "frida_named": ("frida",),
+    "avc_denied": ("avc: denied", "avc denied"),
+    "signal_or_segv": ("sigsegv", "sigabrt", "signal 11", "signal 6",
+                       "fatal signal"),
+    "ptrace": ("ptrace",),
+    "helper_or_agent": ("frida-helper", "frida-agent", "gum-js",
+                        "re.frida"),
+    "permission_denied": ("permission denied", "operation not "
+                          "permitted"),
+    "system_server": ("system_server", "systemserver"),
+    "zygote": ("zygote",),
+    "oom_or_killed": ("out of memory", "oom", "killed process",
+                      "lowmemorykiller", "lmkd"),
+    "tombstone": ("tombstone", "native crash"),
+    "services_missing": ("can't find service", "cant find service"),
+}
+
+
+def _failure_category_counts(text):
+    counts = Counter()
+    lines = 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        lines += 1
+        lower = line.lower()
+        for category, needles in _FAILURE_SHAPE_CATEGORIES.items():
+            if any(needle in lower for needle in needles):
+                counts[category] += 1
+    return lines, {name: counts.get(name, 0)
+                   for name in _FAILURE_SHAPE_CATEGORIES}
+
+
+def capture_failure_shape(adb, steps, label):
+    """Logcat-tail + dmesg-tail category counts after a server or
+    app death. dmesg is often unavailable (permission/shape only:
+    rc, byte count, category counts -- never text)."""
+    shape = {"label": label}
+    rc, out, _err, seconds, error = run_cmd(
+        adb.argv("logcat", "-d", "-t", "1000", "-v", "threadtime"),
+        timeout=60)
+    lines, counts = _failure_category_counts(out)
+    shape["logcat_tail"] = {"rc": rc, "lines": lines,
+                            "bytes": len(out), "categories": counts}
+    steps.add(f"failure-shape logcat tail ({label})", rc == 0, seconds,
+              {"lines": lines, "categories": counts}, error)
+    rc, out, err, seconds, error = run_cmd(
+        adb.argv("shell", "dmesg 2>/dev/null | tail -200"), timeout=30)
+    lines, counts = _failure_category_counts(out)
+    shape["dmesg_tail"] = {
+        "rc": rc,
+        "available": bool(out.strip()),
+        "lines": lines,
+        "bytes": len(out),
+        "stderr_bytes": len(err),
+        "categories": counts,
+        "note": "counts only; dmesg text never emitted; "
+                "available=false is the expected shape when "
+                "kernel-log access is refused",
+    }
+    steps.add(f"failure-shape dmesg tail ({label})", True, seconds,
+              {"available": shape["dmesg_tail"]["available"],
+               "lines": lines, "categories": counts}, error)
+    shape["services"] = service_state(adb)
+    shape["services_alive"] = services_alive(shape["services"])
+    shape["frida_server_pid_present"] = \
+        adb.pidof(REMOTE_SERVER_NAME) is not None
+    return shape
 
 
 class _AttemptDone(Exception):
@@ -757,6 +1072,15 @@ class FridaClient:
         self.module = None
         self.device = None
         self.agent_source = None
+        # Server-instance state: a fresh instance per attach, mode
+        # rotation, and a mode that dies on attach is never reused.
+        self.mode_cursor = 0
+        self.current_mode = None
+        self.successful_mode = None
+        self.modes_failed_on_attach = set()
+        self.last_server_verdict = None
+        self.service_records = report.setdefault(
+            "system_services", [])
 
     def prepare(self):
         """Returns True when attach attempts may proceed."""
@@ -803,50 +1127,154 @@ class FridaClient:
         info["agent_script_sha256_prefix16"] = sha256_prefix16(
             self.agent_source.encode())
 
+        # Push only. NO server is started here: the control attach
+        # and each app attempt start (and stop) their own fresh
+        # instance, and no server process exists while the app
+        # launches/settles (CI 50059339312 fix round).
         started = time.time()
-        if not start_frida_server(self.adb, self.steps, self.args,
-                                  self.report):
-            self.techniques.add("frida_server_start", "failed",
+        if not push_frida_server(self.adb, self.steps, self.args,
+                                 self.report):
+            self.techniques.add("frida_server_push", "failed",
                                 time.time() - started)
             return False
         self.techniques.add(
-            "frida_server_start", "ok", time.time() - started,
+            "frida_server_push", "ok", time.time() - started,
             {"server_version_on_device":
              info.get("server_version_on_device"),
-             "server_pid_present": info.get("server_pid_present")})
+             "server_version_match_expected":
+             info.get("server_version_match_expected")})
+        info["server_start_modes"] = list(FRIDA_SERVER_MODES)
+        return True
 
+    def _candidate_modes(self):
+        ordered = [FRIDA_SERVER_MODES[
+            (self.mode_cursor + offset) % len(FRIDA_SERVER_MODES)]
+            for offset in range(len(FRIDA_SERVER_MODES))]
+        candidates = [mode for mode in ordered
+                      if mode not in self.modes_failed_on_attach]
+        if self.successful_mode in candidates:
+            # A mode proven by the control attach goes first, but
+            # the rest remain as rotation if it now fails to start.
+            candidates.remove(self.successful_mode)
+            candidates.insert(0, self.successful_mode)
+        return candidates
+
+    def start_fresh_server(self, label):
+        """Start a fresh server instance for one attach, reconnect
+        the client device handle (a handle to a dead server is
+        useless), and verify responsiveness via enumerate (count
+        only). Start/enumerate failures rotate to the next mode
+        within this call, bounded by the mode list. Returns True
+        when self.device is usable; verdict in
+        self.last_server_verdict otherwise."""
         started = time.time()
-        status, device, _secs = call_with_timeout(
-            lambda: frida.get_usb_device(timeout=5), timeout=30)
-        if status != "ok" or device is None:
-            self.steps.add("frida get_usb_device", False,
-                           time.time() - started, error=status)
-            self.techniques.add("frida_device_connect",
-                                f"failed_{status}",
-                                time.time() - started)
+        candidates = self._candidate_modes()
+        if not candidates:
+            self.last_server_verdict = "all_modes_failed_on_attach"
+            self.techniques.add(f"frida_server_start_{label}",
+                                self.last_server_verdict, 0,
+                                {"modes_failed_on_attach": sorted(
+                                    self.modes_failed_on_attach)})
             return False
-        self.device = device
-        self.techniques.add("frida_device_connect", "ok",
+        for mode in candidates:
+            if time.time() > self.deadline:
+                self.last_server_verdict = "skipped_deadline"
+                break
+            record = start_frida_server_instance(
+                self.adb, self.steps, self.report, label, mode)
+            self.current_mode = mode
+            self.mode_cursor = (FRIDA_SERVER_MODES.index(mode) + 1) \
+                % len(FRIDA_SERVER_MODES)
+            if not record["alive_after_2s_settle"]:
+                self.last_server_verdict = \
+                    f"server_start_failed_{mode}"
+                record["instance_verdict"] = self.last_server_verdict
+                continue
+            status, device, _secs = call_with_timeout(
+                lambda: self.module.get_usb_device(timeout=5),
+                timeout=30)
+            if status != "ok" or device is None:
+                self.steps.add(
+                    f"frida get_usb_device ({label}/{mode})", False,
+                    time.time() - started, error=status)
+                self.last_server_verdict = \
+                    f"device_connect_failed_{status}"
+                record["instance_verdict"] = self.last_server_verdict
+                record["server_alive_after"] = \
+                    self.adb.pidof(REMOTE_SERVER_NAME) is not None
+                if not record["server_alive_after"]:
+                    self.modes_failed_on_attach.add(mode)
+                    record["failure_shape"] = capture_failure_shape(
+                        self.adb, self.steps, f"{label}-{mode}")
+                continue
+            self.device = device
+            status, processes, _secs = call_with_timeout(
+                device.enumerate_processes, timeout=20)
+            count = len(processes) if status == "ok" and processes \
+                else None
+            record["enumerate_processes_count"] = count
+            record["enumerate_status"] = status
+            self.report["frida"]["enumerate_processes_count"] = count
+            if status != "ok":
+                self.last_server_verdict = \
+                    f"enumerate_failed_{status}"
+                record["instance_verdict"] = self.last_server_verdict
+                record["server_alive_after"] = \
+                    self.adb.pidof(REMOTE_SERVER_NAME) is not None
+                if not record["server_alive_after"]:
+                    self.modes_failed_on_attach.add(mode)
+                    record["failure_shape"] = capture_failure_shape(
+                        self.adb, self.steps, f"{label}-{mode}")
+                continue
+            record["instance_verdict"] = "ok"
+            self.last_server_verdict = "ok"
+            self.techniques.add(
+                f"frida_server_start_{label}", "ok",
+                time.time() - started,
+                {"mode": mode, "enumerate_processes_count": count,
+                 "device_type": getattr(device, "type", None)})
+            return True
+        self.techniques.add(f"frida_server_start_{label}",
+                            self.last_server_verdict or "failed",
                             time.time() - started,
-                            {"device_type": getattr(device, "type", None)})
+                            {"modes_tried": candidates,
+                             "modes_failed_on_attach": sorted(
+                                 self.modes_failed_on_attach)})
+        stop_frida_server(self.adb, self.steps, quiet=True)
+        self.device = None
+        return False
 
-        # Server-responsiveness sanity before touching the app:
-        # enumerate processes (count only, names never emitted).
-        started = time.time()
-        status, processes, _secs = call_with_timeout(
-            device.enumerate_processes, timeout=20)
-        count = len(processes) if status == "ok" and processes else None
-        info["enumerate_processes_count"] = count
-        self.techniques.add(
-            "frida_enumerate_processes",
-            "ok" if status == "ok" else f"failed_{status}",
-            time.time() - started, {"process_count": count})
-        return status == "ok"
+    def check_server_after_attach(self, label, attach_status):
+        """After any attach outcome: is the server still alive? If
+        it died, capture the death shape, blacklist the mode, and
+        wait for system services before anything else launches.
+        Returns detail dict for the attempt/control record."""
+        alive = self.adb.pidof(REMOTE_SERVER_NAME) is not None
+        detail = {"server_mode": self.current_mode,
+                  "attach_status": attach_status,
+                  "server_alive_after_attach": alive,
+                  "server_died_on_attach": not alive}
+        if not alive and self.current_mode:
+            self.modes_failed_on_attach.add(self.current_mode)
+            if self.successful_mode == self.current_mode:
+                self.successful_mode = None
+            detail["failure_shape"] = capture_failure_shape(
+                self.adb, self.steps, label)
+            detail["services_alive_after_death"] = \
+                detail["failure_shape"]["services_alive"]
+            if not detail["services_alive_after_death"]:
+                detail["services_recovered"] = wait_for_services(
+                    self.adb, self.steps, f"after-{label}",
+                    timeout=90, deadline=self.deadline,
+                    records=self.service_records)
+        self.report["frida"]["modes_failed_on_attach"] = sorted(
+            self.modes_failed_on_attach)
+        return detail
 
-    def control_attach(self):
-        """Attach to a benign sleep process. Distinguishes broken
-        server/attach mechanics from app-specific refusal."""
-        started = time.time()
+    def _control_attach_once(self, label):
+        """One control attach on the already-started fresh server.
+        Returns (verdict, detail). Always stops the server after:
+        no server process may exist while the app launches."""
         _rc, out, _err = self.adb.shell(
             "control sleep start",
             "nohup sleep 180 >/dev/null 2>&1 </dev/null & echo $!",
@@ -855,17 +1283,33 @@ class FridaClient:
         sleep_pid = int(match.group(1)) if match else \
             self.adb.pidof("sleep")
         if sleep_pid is None:
-            self.techniques.add("frida_attach_control", "unavailable",
-                                time.time() - started,
-                                {"reason": "could not start sleep"})
-            return False
+            stop_frida_server(self.adb, self.steps, quiet=True)
+            return "unavailable", {"reason": "could not start sleep",
+                                   "label": label}
+        # Never attach to an unverified pid: a mis-parsed $! must
+        # not turn the control into an attach to some system
+        # process (one candidate explanation for a system-wide
+        # collapse must be excluded by construction).
+        _rc, comm, _err = self.adb.shell(
+            "control sleep comm check",
+            f"cat /proc/{sleep_pid}/comm 2>/dev/null", timeout=20)
+        if comm.strip() != "sleep":
+            self.adb.shell("control sleep kill", f"kill {sleep_pid}",
+                           timeout=20)
+            stop_frida_server(self.adb, self.steps, quiet=True)
+            return "unavailable", {
+                "reason": "sleep pid comm mismatch; attach not "
+                          "attempted", "label": label}
         verdict = "failed"
-        detail = {}
+        detail = {"label": label, "sleep_comm_verified": True}
+        attach_status = None
         session = None
         try:
             status, session, secs = call_with_timeout(
                 lambda: self.device.attach(sleep_pid), timeout=30)
+            attach_status = status
             detail["attach_seconds"] = round(secs, 2)
+            detail["attach_status"] = status
             if status != "ok":
                 verdict = f"attach_{status}"
             else:
@@ -900,14 +1344,77 @@ class FridaClient:
                 call_with_timeout(session.detach, timeout=10)
             self.adb.shell("control sleep kill", f"kill {sleep_pid}",
                            timeout=20)
+        # CI 50059339312 shape: ServerNotRunningError here means
+        # the server died ON attach. Record it, blacklist the
+        # mode, capture the death shape, check services.
+        detail.update(self.check_server_after_attach(
+            f"control-{label}", attach_status))
+        if verdict == "ok" and detail["server_alive_after_attach"]:
+            self.successful_mode = self.current_mode
+        stop_frida_server(self.adb, self.steps, quiet=True)
+        self.device = None
+        return verdict, detail
+
+    def control_attach(self):
+        """Control attach on a fresh server instance, retried once
+        on the next start mode if the server dies on attach (the
+        CI 50059339312 failure). Distinguishes broken
+        server/attach mechanics from app-specific refusal; a
+        control failure never blocks the app attempts, which get
+        their own fresh instances and remaining modes."""
+        started = time.time()
+        verdict = "failed"
+        detail = {}
+        for round_no in (1, 2):
+            if time.time() > self.deadline:
+                verdict = "skipped_deadline"
+                break
+            wait_for_services(
+                self.adb, self.steps, f"pre-control-{round_no}",
+                timeout=60, deadline=self.deadline,
+                records=self.service_records)
+            if not self.start_fresh_server(f"control{round_no}"):
+                verdict = f"server_{self.last_server_verdict}"
+                detail = {"round": round_no,
+                          "modes_failed_on_attach": sorted(
+                              self.modes_failed_on_attach)}
+                # start_fresh_server already rotated through every
+                # untried mode; a second round would repeat them.
+                break
+            verdict, detail = self._control_attach_once(
+                f"control{round_no}")
+            detail["round"] = round_no
+            self.techniques.add(
+                f"frida_attach_control_{round_no}", verdict,
+                time.time() - started, detail)
+            if verdict == "ok":
+                break
+            if not detail.get("server_died_on_attach"):
+                # Server survived but attach/script/RPC failed:
+                # another start mode is not the discriminating
+                # variable; keep modes for the app attempts.
+                break
         self.techniques.add("frida_attach_control", verdict,
-                            time.time() - started, detail)
+                            time.time() - started,
+                            {"successful_mode": self.successful_mode,
+                             "modes_failed_on_attach": sorted(
+                                 self.modes_failed_on_attach)})
+        self.report["frida"]["control_verdict"] = verdict
+        self.report["frida"]["successful_server_mode"] = \
+            self.successful_mode
         return verdict == "ok"
 
     def attach_attempt(self, name, settle_seconds, collect_seconds,
                        component, capture_hierarchy=False):
         """One fresh launch + attach window. Returns attempt record;
-        record['census'] present only when snapshots were obtained."""
+        record['census'] present only when snapshots were obtained.
+
+        Order (CI 50059339312 fix): wait for system services ->
+        ensure NO frida-server process exists -> launch + settle
+        the app -> only then start a fresh server instance and
+        attach quickly. App death during settle therefore cannot
+        be blamed on a running frida-server, and a server that
+        died on a previous attach is never reused."""
         package = self.args.package
         attempt = {"attempt": name, "settle_seconds_requested":
                    settle_seconds,
@@ -918,39 +1425,107 @@ class FridaClient:
             self.techniques.add(f"frida_attach_{name}",
                                 "skipped_deadline", 0)
             return attempt
-        wake_device(self.adb)
-        force_stop(self.adb, package)
+        attempt["services_alive_before_launch"] = wait_for_services(
+            self.adb, self.steps, f"pre-{name}", timeout=90,
+            deadline=self.deadline, records=self.service_records)
+        stop_frida_server(self.adb, self.steps, quiet=True)
+        attempt["frida_server_running_at_launch"] = \
+            self.adb.pidof(REMOTE_SERVER_NAME) is not None
+        wake_device(self.adb,
+                    services_ok=attempt["services_alive_before_launch"])
+        force_stop(self.adb, package,
+                   services_ok=attempt["services_alive_before_launch"])
         time.sleep(1)
-        launched, method, total_ms = launch_app(
+        launched, method, total_ms, launch_detail = launch_app(
             self.adb, package, component)
         attempt["launch_method"] = method
         attempt["launch_total_time_ms"] = total_ms
         attempt["launched"] = launched
+        attempt["launch_detail"] = launch_detail
         if not launched:
-            attempt["verdict"] = "launch_failed"
-            self.techniques.add(f"frida_attach_{name}", "launch_failed",
+            attempt["verdict"] = (
+                "launch_failed_services_down"
+                if method == "none_services_down" or
+                launch_detail.get("am_error_category") ==
+                "services_down" else "launch_failed")
+            attempt["failure_shape"] = capture_failure_shape(
+                self.adb, self.steps, f"{name}-launch-failed")
+            if not attempt["failure_shape"]["services_alive"]:
+                attempt["services_recovered_after"] = \
+                    wait_for_services(
+                        self.adb, self.steps, f"after-{name}",
+                        timeout=90, deadline=self.deadline,
+                        records=self.service_records)
+            self.techniques.add(f"frida_attach_{name}",
+                                attempt["verdict"],
                                 time.time() - started)
             return attempt
         pid = self.adb.wait_pid(package, timeout=30)
         attempt["pid_present"] = pid is not None
         if pid is None:
             attempt["verdict"] = "pid_not_found"
+            attempt["services_alive_at_pid_timeout"] = \
+                services_alive(service_state(self.adb))
             self.techniques.add(f"frida_attach_{name}", "pid_not_found",
                                 time.time() - started)
             force_stop(self.adb, package)
             return attempt
+        attempt["_pid"] = pid  # internal: logcat app-pid census only
         if settle_seconds > 0:
-            alive, died_after = settle(self.adb, package, settle_seconds)
+            alive, died_after, services_at_death = settle(
+                self.adb, package, settle_seconds)
             attempt["app_alive_after_settle"] = alive
             attempt["app_died_during_settle_after_seconds"] = died_after
+            attempt["services_alive_at_app_death"] = services_at_death
             if not alive:
-                attempt["verdict"] = "app_died_before_attach"
+                # Discriminated verdict: services gone at death =>
+                # system collapse took the app; services alive =>
+                # app exited on its own with no frida-server
+                # running (root/emulator/file presence only).
+                attempt["verdict"] = (
+                    "app_died_before_attach_services_down"
+                    if services_at_death is False else
+                    "app_died_before_attach")
+                attempt["failure_shape"] = capture_failure_shape(
+                    self.adb, self.steps, f"{name}-app-died-settle")
+                if not attempt["failure_shape"]["services_alive"]:
+                    attempt["services_recovered_after"] = \
+                        wait_for_services(
+                            self.adb, self.steps, f"after-{name}",
+                            timeout=90, deadline=self.deadline,
+                            records=self.service_records)
                 self.techniques.add(f"frida_attach_{name}",
-                                    "app_died_before_attach",
+                                    attempt["verdict"],
                                     time.time() - started)
                 return attempt
             # Pid may have changed across a splash restart.
             pid = self.adb.pidof(package) or pid
+            attempt["_pid"] = pid
+        # App is up and settled with no server running. Start a
+        # fresh instance now and attach immediately after.
+        attempt["app_alive_before_server_start"] = \
+            self.adb.pidof(package) is not None
+        if not attempt["app_alive_before_server_start"]:
+            attempt["verdict"] = "app_died_before_attach"
+            self.techniques.add(f"frida_attach_{name}",
+                                attempt["verdict"],
+                                time.time() - started)
+            return attempt
+        if not self.start_fresh_server(name):
+            attempt["verdict"] = f"server_{self.last_server_verdict}"
+            attempt["server_mode"] = self.current_mode
+            attempt["app_alive_after_server_failure"] = \
+                self.adb.pidof(package) is not None
+            attempt["services_alive_after_server_failure"] = \
+                services_alive(service_state(self.adb))
+            self.techniques.add(f"frida_attach_{name}",
+                                attempt["verdict"],
+                                time.time() - started)
+            force_stop(self.adb, package)
+            return attempt
+        attempt["server_mode"] = self.current_mode
+        pid = self.adb.pidof(package) or pid
+        attempt["_pid"] = pid
 
         messages = []
         message_lock = threading.Lock()
@@ -979,6 +1554,9 @@ class FridaClient:
             status, session, secs = call_with_timeout(
                 lambda: self.device.attach(pid), timeout=30)
             attempt["attach_seconds"] = round(secs, 2)
+            attempt["attach_status"] = status
+            attempt["app_alive_after_attach_call"] = \
+                self.adb.pidof(package) is not None
             if status != "ok":
                 attempt["verdict"] = f"attach_{status}"
             if "verdict" not in attempt:
@@ -1013,6 +1591,9 @@ class FridaClient:
             attempt["app_died_after_attach_seconds"] = died_after_attach
             attempt["app_alive_at_collect_end"] = \
                 self.adb.pidof(package) is not None
+            if died_after_attach is not None:
+                attempt["services_alive_at_app_death"] = \
+                    services_alive(service_state(self.adb))
 
             if attempt["app_alive_at_collect_end"]:
                 def _snapshot():
@@ -1040,6 +1621,25 @@ class FridaClient:
         finally:
             if session is not None:
                 call_with_timeout(session.detach, timeout=10)
+            # Server death on attach (CI 50059339312 shape) and/or
+            # app death after attach: capture shape, blacklist a
+            # dead server's mode, wait for service recovery so the
+            # next attempt/fallback starts from a live system.
+            attempt.update(self.check_server_after_attach(
+                f"{name}-attach", attempt.get("attach_status")))
+            if attempt.get("app_died_after_attach_seconds") \
+                    is not None and \
+                    not attempt.get("server_died_on_attach"):
+                attempt["failure_shape"] = capture_failure_shape(
+                    self.adb, self.steps, f"{name}-app-died-collect")
+                if not attempt["failure_shape"]["services_alive"]:
+                    attempt["services_recovered_after"] = \
+                        wait_for_services(
+                            self.adb, self.steps, f"after-{name}",
+                            timeout=90, deadline=self.deadline,
+                            records=self.service_records)
+            stop_frida_server(self.adb, self.steps, quiet=True)
+            self.device = None
             force_stop(self.adb, package)
             attempt["seconds"] = round(time.time() - started, 2)
 
@@ -1096,6 +1696,11 @@ class FridaClient:
             {"snapshot_count": attempt["snapshot_count"],
              "hooks_installed": attempt.get("hooks_installed"),
              "verifier_discovery": attempt.get("verifier_discovery"),
+             "server_mode": attempt.get("server_mode"),
+             "server_died_on_attach":
+             attempt.get("server_died_on_attach"),
+             "frida_server_running_at_launch":
+             attempt.get("frida_server_running_at_launch"),
              "app_alive_at_collect_end":
              attempt.get("app_alive_at_collect_end")})
         return attempt
@@ -1186,6 +1791,13 @@ def capture_hierarchy_shape(adb, steps):
     resource-id-local-name census, flag counts, text presence/length
     buckets. Raw XML and UI text are never written anywhere."""
     started = time.time()
+    if not services_alive(service_state(adb)):
+        # uiautomator needs the window service; against dead
+        # services it only produces noise.
+        steps.add("uiautomator dump", False, 0,
+                  {"skipped": "system services down"})
+        return {"verdict": "unavailable_services_down",
+                "seconds": round(time.time() - started, 2)}
     adb.shell("uiautomator dump",
               f"uiautomator dump {REMOTE_HIERARCHY_PATH}", timeout=30)
     rc, out, _err, seconds, error = run_cmd(
@@ -1298,19 +1910,74 @@ def probe_fallback_tools(adb, steps, report, techniques):
     return probes
 
 
-def _fallback_launch(adb, args, component, settle_seconds=5):
-    """Fresh launch for a fallback census. Returns pid or None."""
-    wake_device(adb)
-    force_stop(adb, args.package)
-    time.sleep(1)
-    launched, _method, _total = launch_app(adb, args.package, component)
-    if not launched:
-        return None
-    pid = adb.wait_pid(args.package, timeout=30)
-    if pid is None:
-        return None
-    alive, _died = settle(adb, args.package, settle_seconds)
-    return adb.pidof(args.package) if alive else None
+def _fallback_launch(adb, steps, args, component, settle_seconds=5,
+                     deadline=None, records=None, label="fallback"):
+    """Fresh launch for a fallback census. Returns
+    (pid_or_None, failure_verdict_or_None, detail).
+
+    Each fallback waits for system-service recovery independently
+    and retries the launch once after a failure: in CI
+    50059339312 every fallback was launch_failed purely because
+    services were still dead, and they recovered later in the
+    same boot. No frida-server process exists during these
+    launches either."""
+    detail = {"tries": []}
+    failure = "launch_failed"
+    for try_no in (1, 2):
+        if deadline is not None and time.time() > deadline:
+            return None, "skipped_deadline", detail
+        services_ok = wait_for_services(
+            adb, steps, f"pre-{label}-{try_no}", timeout=90,
+            deadline=deadline, records=records)
+        stop_frida_server(adb, steps, quiet=True)
+        wake_device(adb, services_ok=services_ok)
+        force_stop(adb, args.package, services_ok=services_ok)
+        time.sleep(1)
+        server_at_launch = adb.pidof(REMOTE_SERVER_NAME) is not None
+        launched, method, _total, launch_detail = launch_app(
+            adb, args.package, component)
+        record = {"try": try_no,
+                  "services_alive_before_launch": services_ok,
+                  "frida_server_running_at_launch": server_at_launch,
+                  "launch_method": method,
+                  "launch_detail": launch_detail}
+        detail["tries"].append(record)
+        if not launched:
+            failure = ("launch_failed_services_down"
+                       if method == "none_services_down" or
+                       launch_detail.get("am_error_category") ==
+                       "services_down" or not services_ok
+                       else "launch_failed")
+            record["failure"] = failure
+        else:
+            pid = adb.wait_pid(args.package, timeout=30)
+            record["pid_present"] = pid is not None
+            if pid is None:
+                failure = "pid_not_found"
+                record["failure"] = failure
+                record["services_alive_at_pid_timeout"] = \
+                    services_alive(service_state(adb))
+            else:
+                alive, died_after, services_at_death = settle(
+                    adb, args.package, settle_seconds)
+                record["app_alive_after_settle"] = alive
+                record["app_died_during_settle_after_seconds"] = \
+                    died_after
+                record["services_alive_at_app_death"] = \
+                    services_at_death
+                if alive:
+                    return adb.pidof(args.package), None, detail
+                failure = ("app_died_during_settle_services_down"
+                           if services_at_death is False else
+                           "app_died_during_settle")
+                record["failure"] = failure
+        if try_no == 1:
+            # Capture shape once, then let the retry's
+            # wait-for-services ride out a system_server restart.
+            detail["failure_shape"] = capture_failure_shape(
+                adb, steps, f"{label}-launch-failed")
+            force_stop(adb, args.package)
+    return None, failure, detail
 
 
 _METHOD_SHAPE_RE = re.compile(
@@ -1355,11 +2022,15 @@ def art_trace_fallback(adb, steps, args, report, techniques, deadline,
         record["verdict"] = "skipped_deadline"
         techniques.add("art_method_tracing", "skipped_deadline", 0)
         return
-    pid = _fallback_launch(adb, args, component)
+    pid, failure, launch_detail = _fallback_launch(
+        adb, steps, args, component, deadline=deadline,
+        records=report.setdefault("system_services", []),
+        label="art-trace")
     record["app_pid_present"] = pid is not None
+    record["launch"] = launch_detail
     if pid is None:
-        record["verdict"] = "launch_failed"
-        techniques.add("art_method_tracing", "launch_failed",
+        record["verdict"] = failure or "launch_failed"
+        techniques.add("art_method_tracing", record["verdict"],
                        time.time() - started)
         force_stop(adb, args.package)
         return
@@ -1379,20 +2050,31 @@ def art_trace_fallback(adb, steps, args, report, techniques, deadline,
             variant = label
             break
         record[f"start_{label}_rc"] = rc
+        record[f"start_{label}_error_category"] = \
+            _launch_error_category(out, err)
     record["profile_started"] = started_ok
     record["profile_variant"] = variant
     if not started_ok:
-        record["verdict"] = "unavailable_not_profileable"
-        record["note"] = ("am profile refused (app likely not "
+        services_down = not services_alive(service_state(adb)) or \
+            "services_down" in (
+                record.get("start_plain_error_category"),
+                record.get("start_sampling-1000us_error_category"))
+        record["verdict"] = ("unavailable_services_down"
+                             if services_down else
+                             "unavailable_not_profileable")
+        record["note"] = ("activity service down during am profile"
+                          if services_down else
+                          "am profile refused (app likely not "
                           "profileable/debuggable from shell)")
-        techniques.add("art_method_tracing",
-                       "unavailable_not_profileable",
+        techniques.add("art_method_tracing", record["verdict"],
                        time.time() - started)
         force_stop(adb, args.package)
         return
-    alive, died_after = settle(adb, args.package, collect)
+    alive, died_after, services_at_death = settle(
+        adb, args.package, collect)
     record["app_alive_at_collect_end"] = alive
     record["app_died_after_seconds"] = died_after
+    record["services_alive_at_app_death"] = services_at_death
     adb.shell("am profile stop", f"am profile stop {args.package}",
               timeout=30)
     _rc, out, _err = adb.shell(
@@ -1448,11 +2130,15 @@ def strace_fallback(adb, steps, args, report, techniques, deadline,
         record["verdict"] = "skipped_deadline"
         techniques.add("strace_syscall_census", "skipped_deadline", 0)
         return
-    pid = _fallback_launch(adb, args, component)
+    pid, failure, launch_detail = _fallback_launch(
+        adb, steps, args, component, deadline=deadline,
+        records=report.setdefault("system_services", []),
+        label="strace")
     record["app_pid_present"] = pid is not None
+    record["launch"] = launch_detail
     if pid is None:
-        record["verdict"] = "launch_failed"
-        techniques.add("strace_syscall_census", "launch_failed",
+        record["verdict"] = failure or "launch_failed"
+        techniques.add("strace_syscall_census", record["verdict"],
                        time.time() - started)
         force_stop(adb, args.package)
         return
@@ -1509,11 +2195,15 @@ def simpleperf_fallback(adb, steps, args, report, techniques, deadline,
         record["verdict"] = "skipped_deadline"
         techniques.add("simpleperf_stat", "skipped_deadline", 0)
         return
-    pid = _fallback_launch(adb, args, component)
+    pid, failure, launch_detail = _fallback_launch(
+        adb, steps, args, component, deadline=deadline,
+        records=report.setdefault("system_services", []),
+        label="simpleperf")
     record["app_pid_present"] = pid is not None
+    record["launch"] = launch_detail
     if pid is None:
-        record["verdict"] = "launch_failed"
-        techniques.add("simpleperf_stat", "launch_failed",
+        record["verdict"] = failure or "launch_failed"
+        techniques.add("simpleperf_stat", record["verdict"],
                        time.time() - started)
         force_stop(adb, args.package)
         return
@@ -1565,8 +2255,12 @@ def render_md(report):
         f"- status: **{report.get('status')}**",
         f"- reason: {report.get('status_reason') or 'none'}",
         f"- package: `{report.get('package')}`",
-        "- route: attach-after-launch (after-splash + immediate), "
-        "control attach first; fallbacks only if Frida produced no "
+        "- route: attach-after-launch (after-splash + immediate); "
+        "app launches/settles with NO frida-server running, a "
+        "fresh server instance (rotating start modes) is started "
+        "only at attach time; control attach first on its own "
+        "fresh instance; every launch waits for system-service "
+        "recovery first; fallbacks only if Frida produced no "
         "census. No clicks, no playback, no screenshots.",
         "- boundary: shape only (counts, lengths, volumes, algorithm/"
         "class/method names, status classes, file categories, prefs "
@@ -1596,6 +2290,38 @@ def render_md(report):
             "install_ok") if key in env])
     lines.append("")
 
+    frida_info = report.get("frida") or {}
+    if frida_info:
+        lines += ["## Frida server lifecycle", "",
+                  f"- control verdict: "
+                  f"{frida_info.get('control_verdict')}, successful "
+                  f"mode: {frida_info.get('successful_server_mode')}, "
+                  f"modes failed on attach: "
+                  f"{frida_info.get('modes_failed_on_attach')}"]
+        for instance in frida_info.get("server_instances") or []:
+            lines.append(
+                f"- instance {instance.get('label')}/"
+                f"{instance.get('mode')}: "
+                f"{instance.get('instance_verdict')}, "
+                f"pid_present={instance.get('pid_present')}, "
+                f"alive_after_2s="
+                f"{instance.get('alive_after_2s_settle')}, "
+                f"enumerate="
+                f"{instance.get('enumerate_processes_count')}")
+        lines.append("")
+    service_records = report.get("system_services") or []
+    if service_records:
+        lines += ["## System-service recovery waits", ""]
+        for record in service_records:
+            lines.append(
+                f"- {record.get('label')}: alive="
+                f"{record.get('alive')}, already_alive="
+                f"{record.get('already_alive')}, recovered="
+                f"{record.get('recovered')}, waited="
+                f"{record.get('waited_seconds')}s, polls="
+                f"{record.get('polls')}, final={record.get('final')}")
+        lines.append("")
+
     for attempt in report.get("frida_attempts") or []:
         lines += [f"## Frida attach attempt: {attempt.get('attempt')}",
                   ""]
@@ -1603,8 +2329,14 @@ def render_md(report):
             ["fact", "value"],
             [[key, attempt.get(key)] for key in (
                 "verdict", "launch_method", "launch_total_time_ms",
+                "services_alive_before_launch",
+                "frida_server_running_at_launch",
                 "settle_seconds_requested", "app_alive_after_settle",
-                "attach_seconds", "script_load_seconds",
+                "app_died_during_settle_after_seconds",
+                "services_alive_at_app_death",
+                "server_mode", "attach_status", "attach_seconds",
+                "server_alive_after_attach",
+                "server_died_on_attach", "script_load_seconds",
                 "collect_seconds_actual", "app_alive_at_collect_end",
                 "app_died_after_attach_seconds", "snapshot_count",
                 "hooks_installed", "hooks_absent", "hooks_failed",
@@ -1769,6 +2501,7 @@ def run(args):
         "apk": None,
         "apk_hash_gate": None,
         "environment": {},
+        "system_services": [],
         "frida": {},
         "frida_attempts": [],
         "tool_probes": {},
@@ -1813,6 +2546,12 @@ def run(args):
             techniques.add("apk_install", "failed", 0)
             return report, streams
 
+        # A prior leg (or a system_server restart) may leave
+        # services down; ride that out before resolving/launching
+        # anything, bounded by the soft deadline.
+        wait_for_services(adb, steps, "pre-census", timeout=90,
+                          deadline=deadline,
+                          records=report["system_services"])
         component, activity = resolve_launcher(adb, args.package)
         report["environment"]["launcher_activity"] = activity
         report["environment"]["launcher_component_resolved"] = \
@@ -1864,8 +2603,14 @@ def run(args):
                 techniques.add(name, "skipped_frida_ok", 0)
         else:
             report["status_reason"] = (
-                "no Frida attach attempt produced a census; "
-                "fallbacks ran (verdicts in techniques)")
+                "no Frida attach attempt produced a census "
+                f"(control={report['frida'].get('control_verdict')}, "
+                "attempts="
+                f"{[a.get('verdict') for a in attempts]}, "
+                "modes_failed_on_attach="
+                f"{report['frida'].get('modes_failed_on_attach')}); "
+                "fallbacks ran, each waiting for system-service "
+                "recovery first (verdicts in techniques)")
             art_trace_fallback(adb, steps, args, report, techniques,
                                deadline, component)
             strace_fallback(adb, steps, args, report, techniques,
@@ -1885,14 +2630,22 @@ def run(args):
             last_pid = attempt.pop("_pid", None) or last_pid
         if report["hierarchy"] is None and time.time() < deadline:
             h_started = time.time()
-            pid = _fallback_launch(
-                adb, args, component,
-                settle_seconds=max(0, min(args.settle_seconds, 60)))
+            pid, failure, launch_detail = _fallback_launch(
+                adb, steps, args, component,
+                settle_seconds=max(0, min(args.settle_seconds, 60)),
+                deadline=deadline,
+                records=report["system_services"], label="hierarchy")
             if pid is not None:
                 last_pid = pid
                 report["hierarchy"] = capture_hierarchy_shape(adb, steps)
                 if not report["dumpsys"]:
                     report["dumpsys"] = dumpsys_shape(adb, args.package)
+            else:
+                report["hierarchy"] = {
+                    "verdict": failure or "launch_failed",
+                    "launch": launch_detail,
+                    "note": "hierarchy launch failed after "
+                            "service-recovery waits + one retry"}
             techniques.add(
                 "hierarchy_shape",
                 (report["hierarchy"] or {}).get("verdict",

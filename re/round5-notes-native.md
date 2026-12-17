@@ -138,7 +138,27 @@ download + `re/jadx_run.py` decompile. Add:
   labelled-neighbour vote, and a combined best guess
   (neighbour vote + NB + fingerprint + DEX anchors) with
   confidence capped at `v5-medium`; only `v5-medium` counts
-  toward the assigned total.
+  toward the assigned total. The 78 low-candidates get the same
+  treatment under `low_candidate_fingerprints` /
+  `low_candidate_guess_summary` /
+  `clusters_among_low_candidates`, never added to the headline.
+- Name mapping (fix after CI run 50059339312, which reproduced
+  the headline exactly but emitted empty fingerprints/guesses,
+  floor 0 of 0, `defpackage_class_defs=0`, and all 66 in
+  `missing_from_dex`): R8 classes are in the DEX **default
+  package** (`La9;`, package `""`); jadx presents them as
+  `defpackage.a9`. `cluster5.py` now canonicalises every
+  DEX-derived name to jadx form in `descriptor_to_fqcn`
+  (`a9` → `defpackage.a9`; `dex_fqcn` inverts it), covering
+  class_defs, superclass/interfaces, invoke/field/type owners,
+  field types, annotation types, the dependency graph and the
+  DEX inventory. Expected next CI: `defpackage_class_defs` ≈
+  the R8 mass (jadx total 4,272, modulo jadx/DEX count deltas),
+  `missing_from_dex` empty (or only genuinely renamed
+  synthetics, now listed as `defpackage.*`),
+  `per_class_fingerprints` = 66 rows, non-empty
+  `guess_summary` with floor `N of 66`, clusters computed, and
+  a `defpackage` node with real class_defs/edges in the graph.
 - `unassigned66.clusters_among_still_unassigned`: Jaccard
   connected components over fingerprint features + singletons.
 - `unassigned66.honest_floor`: how many stay unassigned and why
@@ -160,6 +180,22 @@ download + `re/jadx_run.py` decompile. Add:
   20.1.1 low, OkHttp 3.12.13 medium, Kotlin 2.0.0 low) are
   re-graded by the merged evidence; low evidence stays a
   candidate, never an exact claim.
+- Player split (fix after CI run 50059339312 claimed
+  `media3_exoplayer` exact 2.8.4 medium): round 4 established
+  2.8.4 is Mintegral's **bundled ExoPlayer2**, not app Media3.
+  `cluster5.py` now splits player evidence and named classes
+  into app `androidx.media3` vs `bundled_exoplayer2`
+  (`com.google.android.exoplayer{,2}.*`, `ExoPlayerLib/` UA,
+  exoplayer-token and 2.x evidence) before any exact claim.
+  Expected next CI: the media3 row is labelled
+  `androidx.media3 (app player)`, present only on app-side
+  proof, exact only if an app-side 1.x marker pins it
+  (otherwise present/version-unpinned with the exclusion stated
+  in `constraint`); 2.8.4 appears only under
+  `bundled_exoplayer2` / `player_split.bundled_exoplayer2` /
+  `special_verdicts.bundled_exoplayer2` at medium, attributed
+  to the Mintegral-bundled player, and the Media3 fingerprint
+  counts app classes only.
 
 ## Honest limits
 
@@ -191,7 +227,10 @@ download + `re/jadx_run.py` decompile. Add:
   only from in-APK markers. Obfuscated (defpackage) SDK mass is
   invisible to named-class fingerprints — presence evidence
   (meta-data, components, string markers, graph edges from
-  defpackage) is the compensating signal, as in round 4.
+  defpackage) is the compensating signal, as in round 4. The
+  bundled-ExoPlayer2 attribution to Mintegral is inherited from
+  round 4; this leg re-derives the 2.8.4 marker and the split,
+  not the bundling owner.
 - **No local verification.** Per workspace law nothing was built,
   run, or tested locally; CI is the judge. First CI run should be
   read for: pip pin availability, `jni_table.entry_count`,

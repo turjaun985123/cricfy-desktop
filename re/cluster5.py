@@ -27,7 +27,16 @@ gate fails (the only nonzero exit):
      defpackage classes), the v3 naive-Bayes margin/share, the v2
      fingerprint scores, and DEX API-package anchors. Confidence
      is capped at medium and is explicitly uncalibrated; classes
-     below the rule stay on an honest floor, unassigned.
+     below the rule stay on an honest floor, unassigned. The 78
+     low-candidates get the same fingerprint/guess/cluster
+     treatment in a separate section, never added to the headline.
+     Name mapping: R8 classes live in the DEX default package
+     (La9;) and jadx calls them defpackage.a9 -- every DEX-derived
+     name is canonicalised to jadx form in descriptor_to_fqcn
+     (dex_fqcn inverts it), so class_def, superclass/interface and
+     invoke/field/type-owner joins actually meet the jadx names.
+     (First round-5 CI lacked this: defpackage_class_defs=0, all
+     66 missing_from_dex, empty fingerprints/guesses.)
 
   2. sbom_exact    Exact dependency versions only where evidence
      pins them. Reuses deep4_static.sbom_leg (META-INF/*.version,
@@ -48,7 +57,10 @@ gate fails (the only nonzero exit):
      Where no evidence pins an exact version, the output gives a
      narrowed constraint only when a real mechanism supports one
      (Media3 release-train co-versioning across modules, Kotlin
-     metadata floor); otherwise unknown stays unknown. A
+     metadata floor); otherwise unknown stays unknown. Player
+     evidence/classes are split app androidx.media3 vs bundled
+     ExoPlayer2 before any exact claim: ExoPlayerLib/2.8.4 is
+     Mintegral's bundled player (round 4), never app Media3. A
      dependency-graph shape (nodes + class-pair reference edges
      between app / defpackage / named SDK packages, from DEX
      invoke/field/type refs) is emitted as JSON.
@@ -166,6 +178,16 @@ PRIMITIVE_NAMES = {"V": "void", "Z": "boolean", "B": "byte",
 
 
 def descriptor_to_fqcn(desc):
+    """DEX descriptor -> canonical (jadx) fqcn.
+
+    R8 puts obfuscated classes in the DEX *default* package
+    (``La9;``); jadx presents the same class as ``defpackage.a9``.
+    Canonicalising here -- the single point every DEX-derived name
+    passes through (class_defs, superclass/interfaces, invoke /
+    field / type owners, annotation types) -- makes every join
+    against jadx names (scan.defpackage keys, assignments,
+    predictions) compare like with like.  Primitives stay bare.
+    """
     if not desc:
         return ""
     array_depth = 0
@@ -176,12 +198,60 @@ def descriptor_to_fqcn(desc):
         base = desc[1:-1].replace("/", ".")
     else:
         base = PRIMITIVE_NAMES.get(desc, desc)
-    return base + "[]" * array_depth
+    return jadx_fqcn(base) + "[]" * array_depth
 
 
 def package_of(fqcn):
     base = fqcn.rstrip("[]")
     return base.rsplit(".", 1)[0] if "." in base else ""
+
+
+def is_dex_default_package_fqcn(fqcn):
+    """True for a bare DEX name (``a9``, ``a9$b``): default package,
+    i.e. jadx ``defpackage.*``.  Primitives are not classes."""
+    base = (fqcn or "").rstrip("[]")
+    return bool(base) and "." not in base \
+        and base not in PRIMITIVE_NAMES.values()
+
+
+def jadx_fqcn(dex_fqcn):
+    """DEX name -> jadx name: ``a9`` -> ``defpackage.a9``;
+    named / already-jadx / primitive names pass through."""
+    base = (dex_fqcn or "").rstrip("[]")
+    suffix = (dex_fqcn or "")[len(base):]
+    if is_dex_default_package_fqcn(base):
+        return f"defpackage.{base}{suffix}"
+    return dex_fqcn or ""
+
+
+def dex_fqcn(jadx_name):
+    """Jadx name -> DEX name: ``defpackage.a9`` -> ``a9`` (the
+    descriptor is ``La9;``); other names pass through."""
+    base = (jadx_name or "").rstrip("[]")
+    suffix = (jadx_name or "")[len(base):]
+    if base.startswith("defpackage."):
+        return base[len("defpackage."):] + suffix
+    return jadx_name or ""
+
+
+def is_defpackage_package(package):
+    """Canonical defpackage test for either naming side: DEX
+    default package (``""``, pre-canonicalisation) or jadx
+    ``defpackage`` / ``defpackage.*``."""
+    return package in ("", "defpackage") \
+        or (package or "").startswith("defpackage.")
+
+
+def defpackage_simple_name(fqcn):
+    """Simple name if fqcn is a defpackage class in either naming
+    (``a9`` or ``defpackage.a9``), else None.  This is the key
+    space of scan.defpackage / assignments / predictions."""
+    base = (fqcn or "").rstrip("[]")
+    if base.startswith("defpackage."):
+        return base[len("defpackage."):]
+    if is_dex_default_package_fqcn(base):
+        return base
+    return None
 
 
 class Dex:
@@ -573,8 +643,11 @@ def code_refs(dex, code_off, insn_cap=200000):
 # --------------------------------------------------------------------------
 
 def api_package(fqcn, segments=3):
+    # Defpackage (either naming) and primitives have no API package.
+    if defpackage_simple_name(fqcn) is not None:
+        return None
     pkg = package_of(fqcn)
-    if not pkg or pkg.startswith("defpackage"):
+    if not pkg or is_defpackage_package(pkg):
         return None
     return ".".join(pkg.split(".")[:segments])
 
@@ -615,8 +688,8 @@ def dex_fingerprint(dex, cls):
                 pkg = api_package(owner)
                 if pkg:
                     invoke_owner_pkgs[pkg] += 1
-                elif owner.startswith("defpackage."):
-                    defpackage_refs.add(owner.rsplit(".", 1)[-1])
+                elif defpackage_simple_name(owner) is not None:
+                    defpackage_refs.add(defpackage_simple_name(owner))
                 name = ref["name"]
                 if len(name) >= 3 and not OBFUSCATED_NAME_RE.match(name):
                     invoked_vocab[name] += 1
@@ -626,21 +699,29 @@ def dex_fingerprint(dex, cls):
                 pkg = api_package(owner)
                 if pkg:
                     field_owner_pkgs[pkg] += 1
-                elif owner.startswith("defpackage."):
-                    defpackage_refs.add(owner.rsplit(".", 1)[-1])
+                elif defpackage_simple_name(owner) is not None:
+                    defpackage_refs.add(defpackage_simple_name(owner))
         for idx in refs["types"]:
             if idx < len(dex.types):
                 fqcn = descriptor_to_fqcn(dex.types[idx])
                 pkg = api_package(fqcn)
                 if pkg:
                     type_ref_pkgs[pkg] += 1
-                elif fqcn.startswith("defpackage."):
-                    defpackage_refs.add(fqcn.rsplit(".", 1)[-1])
+                elif defpackage_simple_name(fqcn) is not None:
+                    defpackage_refs.add(defpackage_simple_name(fqcn))
     field_type_pkgs = collections.Counter()
     for field in declared_fields:
-        pkg = api_package(descriptor_to_fqcn(field["type_desc"]))
+        field_fqcn = descriptor_to_fqcn(field["type_desc"])
+        pkg = api_package(field_fqcn)
         if pkg:
             field_type_pkgs[pkg] += 1
+        elif defpackage_simple_name(field_fqcn) is not None:
+            defpackage_refs.add(defpackage_simple_name(field_fqcn))
+    # Supertypes are neighbour edges too (DEX side, canonicalised).
+    for supertype in [cls["superclass"]] + list(cls["interfaces"]):
+        simple = defpackage_simple_name(supertype or "")
+        if simple is not None:
+            defpackage_refs.add(simple)
     declared_vocab = collections.Counter(
         m["name"] for m in declared_methods
         if len(m["name"]) >= 3
@@ -672,12 +753,15 @@ def dex_fingerprint(dex, cls):
         shape_flags.append("has_native_method")
     superclass = cls["superclass"]
     return {
-        "fqcn": cls["fqcn"], "dex": cls["dex"],
+        # fqcn is canonical jadx form (defpackage.a9); dex_name is
+        # the raw DEX default-package name (a9, descriptor La9;).
+        "fqcn": jadx_fqcn(cls["fqcn"]),
+        "dex_name": dex_fqcn(cls["fqcn"]),
+        "dex_descriptor": cls.get("descriptor"),
+        "dex": cls["dex"],
         "access_flags": flags,
-        "superclass": superclass if superclass
-        and not superclass.startswith("defpackage.")
-        else (superclass or None),
-        "interfaces": cls["interfaces"][:16],
+        "superclass": jadx_fqcn(superclass) if superclass else None,
+        "interfaces": [jadx_fqcn(i) for i in cls["interfaces"][:16]],
         "declared_methods": len(declared_methods),
         "declared_direct_methods": len(data["direct_methods"]),
         "declared_virtual_methods": len(data["virtual_methods"]),
@@ -940,7 +1024,8 @@ def cluster_targets(fingerprints):
         for flag in fp.get("shape_flags", []):
             feats.add("shape:" + flag)
         superclass = fp.get("superclass") or ""
-        if superclass and not superclass.startswith("defpackage."):
+        if superclass \
+                and defpackage_simple_name(superclass) is None:
             feats.add("super:" + ".".join(
                 superclass.split(".")[:3]))
         for vocab in list(fp.get("invoked_method_vocab", {}))[:8]:
@@ -1010,13 +1095,17 @@ def unassigned_leg(apk_path, jadx_dir, dexes, deadline):
     summary, context = reproduce_round4(jadx_dir)
     if context is None:
         # Degraded: DEX-only shape census of defpackage classes; the
-        # 66 cannot be identified without the jadx tree.
+        # 66 cannot be identified without the jadx tree.  DEX
+        # default-package class_defs are jadx defpackage.* (see
+        # descriptor_to_fqcn), so this count is the R8 mass.
         defpackage = [cls for dex in dexes for cls in dex.classes
-                      if cls["package"].startswith("defpackage")]
+                      if is_defpackage_package(cls["package"])]
         return {
             "reproduction": summary,
             "verdict": "degraded_no_jadx",
             "dex_defpackage_class_defs": len(defpackage),
+            "name_mapping": "DEX default package (La9;) == jadx "
+                            "defpackage.a9",
             "note": "the still-unassigned set is defined by the "
                     "round-4 jadx clustering; without the jadx tree "
                     "it cannot be reproduced, so no per-class dump "
@@ -1029,62 +1118,102 @@ def unassigned_leg(apk_path, jadx_dir, dexes, deadline):
     low_names = sorted(
         name for name, p in predictions.items()
         if p["tier"] == "v3-low-candidate")
-    # DEX class lookup by simple name (defpackage names are unique
-    # in the jadx tree by construction of round 3/4).
+    # DEX class lookup keyed by the jadx simple name.  In raw DEX
+    # these classes sit in the default package (descriptor La9;,
+    # package ""), which descriptor_to_fqcn canonicalises to
+    # defpackage.a9 -- keying on cls["package"] startswith
+    # "defpackage" without that mapping matched nothing (round-5
+    # first CI: defpackage_class_defs=0, all 66 missing).  Both
+    # directions are indexed explicitly: simple name and raw DEX
+    # name (dex_fqcn of the jadx name).
     dex_by_name = {}
+    duplicate_dex_names = []
     for dex in dexes:
         for cls in dex.classes:
-            if cls["package"].startswith("defpackage"):
-                dex_by_name.setdefault(cls["name"], (dex, cls))
+            simple = defpackage_simple_name(cls["fqcn"])
+            if simple is None \
+                    and not is_defpackage_package(cls["package"]):
+                continue
+            if simple is None:
+                simple = cls["name"]
+            if simple in dex_by_name:
+                duplicate_dex_names.append(f"defpackage.{simple}")
+                continue
+            dex_by_name[simple] = (dex, cls)
+            dex_by_name.setdefault(dex_fqcn(f"defpackage.{simple}"),
+                                   (dex, cls))
     fingerprints = {}
+    low_fingerprints = {}
     dex_refs_by_name = {}
     missing_dex = []
-    for name in still_names:
-        if time.time() >= deadline:
-            break
-        found = dex_by_name.get(name)
-        if found is None:
-            missing_dex.append(name)
-            continue
-        dex, cls = found
-        fp = dex_fingerprint(dex, cls)
-        dex_refs_by_name[name] = fp["_defpackage_refs"]
-        fingerprints[name] = fp
+    truncated_dex = []
+
+    def fingerprint_names(names, sink):
+        for name in names:
+            if time.time() >= deadline:
+                truncated_dex.append(f"defpackage.{name}")
+                continue
+            # jadx simple name -> DEX default-package name -> class.
+            found = dex_by_name.get(name) \
+                or dex_by_name.get(dex_fqcn(f"defpackage.{name}"))
+            if found is None:
+                missing_dex.append(f"defpackage.{name}")
+                continue
+            dex, cls = found
+            fp = dex_fingerprint(dex, cls)
+            dex_refs_by_name[name] = fp["_defpackage_refs"]
+            sink[name] = fp
+
+    fingerprint_names(still_names, fingerprints)
+    # The 78 v3 low-candidates get the same fingerprint + guess
+    # treatment, reported separately and never added to the
+    # headline assigned total (round 4 did not count them).
+    fingerprint_names(low_names, low_fingerprints)
     # Neighbour votes need DEX refs only for targets; jadx edges
     # cover the rest of the graph.
     votes = neighbour_votes(context, dex_refs_by_name)
     scan = context["scan"]
-    per_class = []
-    for name in still_names:
-        fp = fingerprints.get(name)
-        if fp is None:
-            continue
-        jadx_rec = scan.defpackage.get(name) or {}
-        own_rec = context["by_name"].get(name) or {}
-        guess = combine_guess(predictions.get(name), votes.get(name),
-                              jadx_rec.get("scores") or {}, fp)
-        fp["guess"] = guess
-        per_class.append({
-            "class": fp["fqcn"],
-            "v3_prediction": predictions.get(name),
-            "neighbour_vote": votes.get(name),
-            "v2_fingerprint_scores": jadx_rec.get("scores") or {},
-            "v2_marker_labels": jadx_rec.get("marker_labels") or {},
-            "jadx_shape": {
-                "imports": (own_rec.get("imports") or [])[:24],
-                "methods": own_rec.get("methods"),
-                "fields": own_rec.get("fields"),
-                "lines": own_rec.get("lines"),
-                "size_bytes": own_rec.get("size_bytes"),
-                "string_categories": own_rec.get("string_categories"),
-                "supertypes": jadx_rec.get("supertypes") or [],
-                "anchors": jadx_rec.get("anchors") or {},
-            },
-            "dex_fingerprint": {
-                k: v for k, v in fp.items() if not k.startswith("_")
-                and k != "guess"},
-            "guess": guess,
-        })
+
+    def build_rows(names, fps):
+        rows = []
+        for name in names:
+            fp = fps.get(name)
+            if fp is None:
+                continue
+            jadx_rec = scan.defpackage.get(name) or {}
+            own_rec = context["by_name"].get(name) or {}
+            guess = combine_guess(predictions.get(name),
+                                  votes.get(name),
+                                  jadx_rec.get("scores") or {}, fp)
+            fp["guess"] = guess
+            rows.append({
+                "class": fp["fqcn"],
+                "dex_name": fp["dex_name"],
+                "v3_prediction": predictions.get(name),
+                "neighbour_vote": votes.get(name),
+                "v2_fingerprint_scores": jadx_rec.get("scores") or {},
+                "v2_marker_labels": jadx_rec.get("marker_labels")
+                or {},
+                "jadx_shape": {
+                    "imports": (own_rec.get("imports") or [])[:24],
+                    "methods": own_rec.get("methods"),
+                    "fields": own_rec.get("fields"),
+                    "lines": own_rec.get("lines"),
+                    "size_bytes": own_rec.get("size_bytes"),
+                    "string_categories": own_rec.get(
+                        "string_categories"),
+                    "supertypes": jadx_rec.get("supertypes") or [],
+                    "anchors": jadx_rec.get("anchors") or {},
+                },
+                "dex_fingerprint": {
+                    k: v for k, v in fp.items()
+                    if not k.startswith("_") and k != "guess"},
+                "guess": guess,
+            })
+        return rows
+
+    per_class = build_rows(still_names, fingerprints)
+    low_per_class = build_rows(low_names, low_fingerprints)
     by_confidence = collections.Counter(
         row["guess"]["confidence"] for row in per_class)
     by_guess = collections.Counter(
@@ -1097,13 +1226,39 @@ def unassigned_leg(apk_path, jadx_dir, dexes, deadline):
         1 for row in floor_rows
         if "tiny" in row["dex_fingerprint"]["shape_flags"])
     clusters = cluster_targets(fingerprints)
+    low_by_confidence = collections.Counter(
+        row["guess"]["confidence"] for row in low_per_class)
+    low_by_guess = collections.Counter(
+        row["guess"]["best_guess"] for row in low_per_class
+        if row["guess"]["best_guess"])
     out = {
         "reproduction": summary,
+        "name_mapping": {
+            "rule": "DEX default package (descriptor La9;, package "
+                    "'') == jadx defpackage.a9; canonicalised in "
+                    "descriptor_to_fqcn, inverted by dex_fqcn",
+            "dex_defpackage_class_defs": sum(
+                1 for dex in dexes for cls in dex.classes
+                if is_defpackage_package(cls["package"])),
+            "duplicate_dex_defpackage_names": duplicate_dex_names,
+        },
         "still_unassigned_count": len(still_names),
         "low_candidate_count": len(low_names),
         "low_candidate_classes": [f"defpackage.{n}" for n in low_names],
         "per_class_fingerprints": per_class,
+        "low_candidate_fingerprints": low_per_class,
+        "low_candidate_guess_summary": {
+            "by_confidence": dict(low_by_confidence.most_common()),
+            "by_best_guess": dict(low_by_guess.most_common()),
+            "note": "same fingerprint/guess rule as the 66, "
+                    "reported separately; NOT added to "
+                    "assigned_total_after_v5 (round 4 did not "
+                    "count v3 low-candidates as assigned)",
+        },
+        "clusters_among_low_candidates": cluster_targets(
+            low_fingerprints),
         "missing_from_dex": missing_dex,
+        "truncated_by_deadline": truncated_dex,
         "guess_summary": {
             "by_confidence": dict(by_confidence.most_common()),
             "by_best_guess": dict(by_guess.most_common()),
@@ -1189,6 +1344,49 @@ def class_set_fingerprint(dex, cls, data):
     return all_line, api_line, len(methods), len(api_methods)
 
 
+# Player split (round-4 finding, re-asserted round 5): the
+# ExoPlayerLib/2.8.4 UA marker is Mintegral's bundled ExoPlayer2,
+# NOT the app's androidx.media3 player.  deep4_static merges both
+# under "media3_exoplayer" (prefixes androidx.media3 +
+# com.google.android.exoplayer, UA token exoplayerlib -> media3),
+# which made the first round-5 CI claim media3 exact 2.8.4 medium.
+# Media3 ships on a 1.x train; a 2.x ExoPlayer version cannot pin
+# it.  Everything player-shaped is therefore split here into
+# app_media3 vs bundled_exoplayer2 before any exact claim.
+BUNDLED_EXOPLAYER2 = "bundled_exoplayer2"
+
+
+def player_family_of_package(package):
+    if package == "androidx.media3" \
+            or package.startswith("androidx.media3."):
+        return "app_media3"
+    if package == "com.google.android.exoplayer2" \
+            or package.startswith("com.google.android.exoplayer2.") \
+            or package == "com.google.android.exoplayer" \
+            or package.startswith("com.google.android.exoplayer."):
+        return BUNDLED_EXOPLAYER2
+    return None
+
+
+def player_evidence_family(evidence_row):
+    """Which player a media3_exoplayer evidence row belongs to."""
+    text = " ".join(str(evidence_row.get(k) or "") for k in
+                    ("source", "constant", "kind")).lower()
+    if "androidx.media3" in text or "androidx/media3" in text \
+            or text.startswith("media3/") or "/media3" in text \
+            or "media3-" in text or "media3_" in text:
+        return "app_media3"
+    if "exoplayer" in text:
+        return BUNDLED_EXOPLAYER2
+    version = str(evidence_row.get("version") or "")
+    major = version.split(".", 1)[0]
+    if major.isdigit() and int(major) >= 2:
+        # Credited to the merged media3 row but 2.x: ExoPlayer2
+        # train, not Media3 (1.x).
+        return BUNDLED_EXOPLAYER2
+    return "app_media3"
+
+
 def dex_version_evidence(dexes):
     """DEX-level version evidence: static VERSION string fields,
     kotlin @Metadata mv, SDK-token+version strings."""
@@ -1196,7 +1394,9 @@ def dex_version_evidence(dexes):
     metadata_mv = collections.Counter()
     for dex in dexes:
         for cls in dex.classes:
-            dep = dep_of_package(cls["package"])
+            family = player_family_of_package(cls["package"])
+            dep = BUNDLED_EXOPLAYER2 if family == BUNDLED_EXOPLAYER2 \
+                else dep_of_package(cls["package"])
             # @Metadata mv (any class; counts only).
             for annotation in dex.class_annotations(cls):
                 if annotation["type_desc"] == "Lkotlin/Metadata;":
@@ -1230,14 +1430,21 @@ def dex_version_evidence(dexes):
                 continue
             lower = text.lower().replace("_", "-")
             for match in d4s.UA_VERSION_RE.finditer(text):
-                dep = d4s.UA_TOKEN_TO_DEP.get(match.group(1).lower())
+                token = match.group(1).lower()
+                dep = d4s.UA_TOKEN_TO_DEP.get(token)
                 if dep:
+                    # ExoPlayerLib/<2.x> is the bundled ExoPlayer2
+                    # UA, never app Media3 evidence.
+                    if token in ("exoplayerlib", "exoplayer"):
+                        dep = BUNDLED_EXOPLAYER2
                     evidence[dep].append({
                         "kind": "dex-string-version",
-                        "source": f"{match.group(1).lower()}/<version>",
+                        "source": f"{token}/<version>",
                         "version": match.group(2),
-                        "confidence": "medium" if match.group(1).lower()
+                        "confidence": "medium" if token
                         in ("exoplayerlib", "okhttp") else "low",
+                        **({"player_family": BUNDLED_EXOPLAYER2}
+                           if dep == BUNDLED_EXOPLAYER2 else {}),
                     })
             for dep, tokens in d4s.SBOM_VERSION_TOKENS.items():
                 if not any(token.replace("_", "-") in lower
@@ -1245,11 +1452,18 @@ def dex_version_evidence(dexes):
                     continue
                 for version in d4s._VERSION_IN_TEXT_RE.findall(lower):
                     if VERSION_RE.match(version):
-                        evidence[dep].append({
+                        target = dep
+                        if dep == "media3_exoplayer" \
+                                and "media3" not in lower:
+                            target = BUNDLED_EXOPLAYER2
+                        evidence[target].append({
                             "kind": "dex-string-token-version",
                             "source": "dex string table (token+version)",
                             "version": version,
                             "confidence": "low",
+                            **({"player_family": BUNDLED_EXOPLAYER2}
+                               if target == BUNDLED_EXOPLAYER2
+                               else {}),
                         })
                         break
     # Dedupe per dep.
@@ -1269,11 +1483,20 @@ def dex_version_evidence(dexes):
 def dependency_graph(dexes, deadline):
     """Class-pair reference edges between app / defpackage / named
     SDK buckets, from DEX invoke/field/type refs + supertypes."""
-    def bucket(package):
-        if package.startswith("defpackage"):
+    def bucket(fqcn):
+        # fqcn, not package: a DEX default-package class is
+        # defpackage.* after canonicalisation, while a primitive
+        # array (int[]) also has package "" and must not land in
+        # the defpackage bucket.
+        if defpackage_simple_name(fqcn) is not None:
             return "defpackage"
+        package = package_of(fqcn)
+        if not package:
+            return "platform_kotlin"
         if package.startswith("app.cricfy"):
             return "app"
+        if player_family_of_package(package) == BUNDLED_EXOPLAYER2:
+            return BUNDLED_EXOPLAYER2
         dep = dep_of_package(package)
         if dep:
             return dep
@@ -1288,13 +1511,13 @@ def dependency_graph(dexes, deadline):
         for cls in dex.classes:
             if time.time() >= deadline:
                 break
-            src = bucket(cls["package"])
+            src = bucket(cls["fqcn"])
             nodes[src] += 1
             targets = set()
             if cls["superclass"]:
-                targets.add(bucket(package_of(cls["superclass"])))
+                targets.add(bucket(cls["superclass"]))
             for interface in cls["interfaces"]:
-                targets.add(bucket(package_of(interface)))
+                targets.add(bucket(interface))
             data = dex.class_data(cls)
             for method in data["direct_methods"] \
                     + data["virtual_methods"]:
@@ -1306,16 +1529,16 @@ def dependency_graph(dexes, deadline):
                     if idx < len(dex.methods):
                         owner = descriptor_to_fqcn(
                             dex.methods[idx]["owner_desc"])
-                        targets.add(bucket(package_of(owner)))
+                        targets.add(bucket(owner))
                 for idx in refs["fields"]:
                     if idx < len(dex.fields):
                         owner = descriptor_to_fqcn(
                             dex.fields[idx]["owner_desc"])
-                        targets.add(bucket(package_of(owner)))
+                        targets.add(bucket(owner))
                 for idx in refs["types"]:
                     if idx < len(dex.types):
                         fqcn = descriptor_to_fqcn(dex.types[idx])
-                        targets.add(bucket(package_of(fqcn)))
+                        targets.add(bucket(fqcn))
             for target in targets:
                 if target != src:
                     edges[(src, target)] += 1
@@ -1345,12 +1568,22 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
                    for row in round4.get("table", [])}
     dex_evidence, metadata_mv = dex_version_evidence(dexes)
 
-    # Class-set fingerprints per dep + submodule group.
+    # Class-set fingerprints per dep + submodule group.  Player
+    # classes are split first: bundled ExoPlayer2 classes
+    # (com.google.android.exoplayer{,2}.*) never enter the app
+    # Media3 fingerprint, and vice versa.
     dep_classes = collections.defaultdict(list)
     group_classes = collections.defaultdict(list)
+    player_class_counts = collections.Counter()
     for dex in dexes:
         for cls in dex.classes:
-            dep = dep_of_package(cls["package"])
+            family = player_family_of_package(cls["package"])
+            if family:
+                player_class_counts[family] += 1
+            if family == BUNDLED_EXOPLAYER2:
+                dep = BUNDLED_EXOPLAYER2
+            else:
+                dep = dep_of_package(cls["package"])
             if dep is None:
                 continue
             data = dex.class_data(cls)
@@ -1358,8 +1591,9 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
                 class_set_fingerprint(dex, cls, data)
             entry = (all_line, api_line, n_methods, n_api)
             dep_classes[dep].append(entry)
-            group_classes[(dep, submodule_group(dep, cls["package"]))] \
-                .append(entry)
+            if dep in d4s.SBOM_DEPS:
+                group_classes[(dep, submodule_group(
+                    dep, cls["package"]))].append(entry)
 
     def fingerprint_of(entries):
         if not entries:
@@ -1391,6 +1625,29 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
             if key not in seen:
                 evidence.append(row)
                 seen.add(key)
+        bundled_evidence = []
+        if dep == "media3_exoplayer":
+            # deep4's merged row credits ExoPlayerLib/2.8.4 (and
+            # any exoplayer-token evidence) to media3; move every
+            # bundled-ExoPlayer2 row out before versions/exact are
+            # computed, so it cannot pin the app player.
+            app_evidence = []
+            for ev in evidence:
+                if player_evidence_family(ev) == BUNDLED_EXOPLAYER2:
+                    bundled_evidence.append(
+                        {**ev, "player_family": BUNDLED_EXOPLAYER2})
+                else:
+                    app_evidence.append(
+                        {**ev, "player_family": "app_media3"})
+            evidence = app_evidence
+            bundled_seen = {(e.get("kind"), e.get("source"),
+                             e.get("version"))
+                            for e in bundled_evidence}
+            for row in dex_evidence.get(BUNDLED_EXOPLAYER2, []):
+                key = (row["kind"], row["source"], row["version"])
+                if key not in bundled_seen:
+                    bundled_evidence.append(row)
+                    bundled_seen.add(key)
         versions = {}
         for ev in evidence:
             version = ev.get("version")
@@ -1400,6 +1657,20 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
                                         rank[confidence])
         present = bool(base.get("present") or dep_classes.get(dep)
                        or evidence)
+        if dep == "media3_exoplayer":
+            # App-Media3 presence needs app-side proof: named
+            # androidx.media3 classes (DEX or jadx), app evidence,
+            # or an androidx.media3 presence source.  Bundled
+            # ExoPlayer2 evidence alone does not make it present.
+            jadx_media3 = sum(
+                count for pkg, count
+                in (base.get("package_classes") or {}).items()
+                if player_family_of_package(pkg) == "app_media3")
+            present = bool(
+                player_class_counts.get("app_media3") or jadx_media3
+                or evidence
+                or "androidx.media3" in str(
+                    base.get("presence_sources") or []))
         if versions:
             best_rank = max(versions.values())
             best = sorted(v for v, r in versions.items()
@@ -1420,6 +1691,62 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
         for (group_dep, group), entries in sorted(group_classes.items()):
             if group_dep == dep and len(entries) >= 3:
                 groups[group] = fingerprint_of(entries)
+        player_extra = {}
+        if dep == "media3_exoplayer":
+            bundled_versions = {}
+            for ev in bundled_evidence:
+                version = ev.get("version")
+                conf = ev.get("confidence")
+                if version and conf in rank:
+                    bundled_versions[version] = max(
+                        bundled_versions.get(version, 0), rank[conf])
+            bundled_best = []
+            bundled_exact = None
+            bundled_confidence = "unknown"
+            if bundled_versions:
+                top = max(bundled_versions.values())
+                bundled_best = sorted(
+                    v for v, r in bundled_versions.items() if r == top)
+                bundled_confidence = {3: "high", 2: "medium",
+                                      1: "low"}[top]
+                if len(bundled_best) == 1 and top >= 2:
+                    bundled_exact = bundled_best[0]
+                elif len(bundled_best) > 1:
+                    bundled_confidence = "conflicting"
+            player_extra = {
+                "label": "androidx.media3 (app player)",
+                "player_family": "app_media3",
+                "player_class_counts": {
+                    "app_media3_named_dex_classes":
+                        player_class_counts.get("app_media3", 0),
+                    "bundled_exoplayer2_named_dex_classes":
+                        player_class_counts.get(BUNDLED_EXOPLAYER2, 0),
+                    "note": "named class_defs only; obfuscated "
+                            "bundled-player mass sits in defpackage "
+                            "and is not counted here",
+                },
+                "bundled_exoplayer2": {
+                    "label": "bundled ExoPlayer2 (ads SDK player, "
+                             "round-4: Mintegral-bundled) -- not "
+                             "app Media3",
+                    "present": bool(bundled_evidence
+                                    or player_class_counts.get(
+                                        BUNDLED_EXOPLAYER2)),
+                    "exact_version": bundled_exact,
+                    "confidence": bundled_confidence,
+                    "version_candidates": sorted(bundled_versions),
+                    "best_evidence_versions": bundled_best,
+                    "fingerprint": fingerprint_of(
+                        dep_classes.get(BUNDLED_EXOPLAYER2) or []),
+                    "evidence": bundled_evidence[:20],
+                    "attribution": "round-4 finding: 2.8.4 is "
+                                   "Mintegral's bundled ExoPlayer2; "
+                                   "attribution is inherited, the "
+                                   "version marker is re-derived "
+                                   "here, and neither pins "
+                                   "androidx.media3",
+                },
+            }
         rows.append({
             "dependency": dep,
             "present": present,
@@ -1433,24 +1760,41 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
             "submodule_fingerprints": groups,
             "evidence": evidence[:20],
             "constraint": None,
+            **player_extra,
         })
     by_dep = {row["dependency"]: row for row in rows}
 
     # Narrowed constraints only where a mechanism supports one.
     media3 = by_dep.get("media3_exoplayer") or {}
+    bundled = media3.get("bundled_exoplayer2") or {}
     if media3.get("present"):
         if media3.get("exact_version"):
             media3["constraint"] = (
-                "all androidx.media3 modules ship on one release "
-                "train; submodule fingerprints above are the same "
-                f"version {media3['exact_version']} by co-versioning "
-                "(inference, labelled)")
+                "app player only: all androidx.media3 modules ship "
+                "on one 1.x release train; submodule fingerprints "
+                "above are the same version "
+                f"{media3['exact_version']} by co-versioning "
+                "(inference, labelled). Bundled ExoPlayer2 "
+                f"({bundled.get('exact_version')}, "
+                f"{bundled.get('confidence')}) is a separate ads-SDK "
+                "player and does not pin this version")
         else:
             media3["constraint"] = (
-                "all androidx.media3 modules share one version "
-                "(release train) but no in-APK marker pins it; "
-                "submodule class-set fingerprints are recorded for "
-                "AAR matching, which is the remaining exact route")
+                "app androidx.media3 present but version NOT "
+                "pinned: no app-side in-APK marker pins the 1.x "
+                "release-train version; submodule class-set "
+                "fingerprints are recorded for AAR matching, "
+                "which is the remaining exact route. The "
+                f"{bundled.get('exact_version')} ExoPlayerLib "
+                "marker belongs to the bundled ExoPlayer2 "
+                "(round-4: Mintegral-bundled), not to app Media3, "
+                "and is excluded from this row's exact version")
+    elif bundled.get("present"):
+        media3["constraint"] = (
+            "no app androidx.media3 proof; only the bundled "
+            "ExoPlayer2 marker is present (see "
+            "bundled_exoplayer2), which must not be read as app "
+            "Media3 presence or version")
     kotlin_row = by_dep.get("kotlin_stdlib") or {}
     if metadata_mv:
         top_mv = metadata_mv.most_common(1)[0][0]
@@ -1501,6 +1845,25 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
                 "kotlin_module_files_total"),
             "known_versions_round4": round4.get("known_versions"),
         },
+        "player_split": {
+            "app_media3": {
+                "present": bool(media3.get("present")),
+                "exact_version": media3.get("exact_version"),
+                "confidence": media3.get("confidence"),
+                "named_dex_classes": player_class_counts.get(
+                    "app_media3", 0),
+            },
+            "bundled_exoplayer2": {
+                "present": bool(bundled.get("present")),
+                "exact_version": bundled.get("exact_version"),
+                "confidence": bundled.get("confidence"),
+                "named_dex_classes": player_class_counts.get(
+                    BUNDLED_EXOPLAYER2, 0),
+                "attribution": "ads-SDK bundled player "
+                               "(round-4: Mintegral); not app "
+                               "Media3",
+            },
+        },
         "special_verdicts": {
             "admaven": ("present" if admaven.get("present")
                         else "absent"),
@@ -1510,6 +1873,17 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
                      "components, or string markers)"),
             "mintegral": ("present" if mintegral.get("present")
                           else "absent"),
+            "app_media3": (
+                f"present, exact {media3.get('exact_version')} "
+                f"({media3.get('confidence')})"
+                if media3.get("exact_version") else
+                "present, version unpinned"
+                if media3.get("present") else "absent/unproven"),
+            "bundled_exoplayer2": (
+                f"present, exact {bundled.get('exact_version')} "
+                f"({bundled.get('confidence')}); Mintegral-bundled "
+                "per round 4, not app Media3"
+                if bundled.get("present") else "absent"),
         },
         "dependency_graph": graph,
         "method": "deep4_static.sbom_leg evidence (version files, "
@@ -1520,7 +1894,10 @@ def sbom_leg(apk_path, jadx_dir, dexes, context, deadline):
                   "@Metadata mv counts; exact version claimed only "
                   "for unique high/medium evidence; class-set "
                   "fingerprints recorded for AAR matching but "
-                  "never used alone to claim a version",
+                  "never used alone to claim a version; player "
+                  "evidence/classes split app androidx.media3 vs "
+                  "bundled ExoPlayer2 before any exact claim "
+                  "(ExoPlayerLib 2.x never pins Media3)",
         "verdict": "sbom_exact_where_pinned",
     }
 
@@ -1555,13 +1932,25 @@ def render_md(doc):
     ]
     for row in sbom.get("table", []):
         fp = row.get("fingerprint") or {}
+        label = row.get("label") or row["dependency"]
         lines.append(
-            f"| {row['dependency']} | {row['present']} | "
+            f"| {label} | {row['present']} | "
             f"{row['exact_version']} | {row['confidence']} | "
             f"{fp.get('class_count')} | "
             f"`{fp.get('class_set_hash_prefix16')}` |")
+        bundled = row.get("bundled_exoplayer2") or {}
+        if bundled:
+            bfp = bundled.get("fingerprint") or {}
+            lines.append(
+                f"| {bundled.get('label')} | "
+                f"{bundled.get('present')} | "
+                f"{bundled.get('exact_version')} | "
+                f"{bundled.get('confidence')} | "
+                f"{bfp.get('class_count')} | "
+                f"`{bfp.get('class_set_hash_prefix16')}` |")
     lines += [
         "",
+        f"- Player split: {sbom.get('player_split')}",
         f"- Special verdicts: {sbom.get('special_verdicts')}",
         f"- Kotlin @Metadata mv: {sbom.get('kotlin_metadata_mv_counts')}",
         "",
@@ -1622,9 +2011,16 @@ def main(argv=None):
                     "methods": len(dex.methods),
                     "fields": len(dex.fields),
                     "class_defs": len(dex.classes),
+                    # DEX default-package class_defs, canonicalised
+                    # to jadx defpackage.* (was 0 before the mapping
+                    # fix: raw DEX package is "").
                     "defpackage_class_defs": sum(
                         1 for c in dex.classes
-                        if c["package"].startswith("defpackage")),
+                        if is_defpackage_package(c["package"])),
+                    "default_package_class_defs": sum(
+                        1 for c in dex.classes
+                        if is_dex_default_package_fqcn(
+                            dex_fqcn(c["fqcn"]))),
                 })
 
     sections = {"dex_inventory": dex_summary}
@@ -1675,6 +2071,29 @@ def main(argv=None):
                                   doc_row.get("evidence", [])):
             if VERSION_RE.match(str(raw_ev.get("version") or "")):
                 doc_ev["version"] = raw_ev["version"]
+        raw_bundled = raw_row.get("bundled_exoplayer2") or {}
+        doc_bundled = doc_row.get("bundled_exoplayer2") or {}
+        for field in ("exact_version", "version_candidates",
+                      "best_evidence_versions"):
+            value = raw_bundled.get(field)
+            values = value if isinstance(value, list) else [value]
+            if doc_bundled and all(
+                    v is None or VERSION_RE.match(str(v))
+                    for v in values):
+                doc_bundled[field] = value
+        for raw_ev, doc_ev in zip(raw_bundled.get("evidence", []),
+                                  doc_bundled.get("evidence", [])):
+            if VERSION_RE.match(str(raw_ev.get("version") or "")):
+                doc_ev["version"] = raw_ev["version"]
+    raw_split = raw_sbom.get("player_split") or {}
+    doc_split = doc_sbom.get("player_split") or {}
+    for family in ("app_media3", "bundled_exoplayer2"):
+        raw_version = (raw_split.get(family) or {}).get(
+            "exact_version")
+        if family in doc_split and (
+                raw_version is None
+                or VERSION_RE.match(str(raw_version))):
+            doc_split[family]["exact_version"] = raw_version
     if isinstance(raw_sbom.get("exact_versions"), dict) \
             and all(VERSION_RE.match(str(v))
                     for v in raw_sbom["exact_versions"].values()):
