@@ -1,17 +1,24 @@
 # Cricfy TV APK — Reverse Engineering Report
 
-Status: **filled from CI evidence run 49985227156 (GREEN)** — REA
-`rea-agents@7.2.0` Android route plus a direct JADX decompile and a
-scripted census, all on GitHub Actions. No local RE was performed; the
-APK was never executed. Every claim below is separated into Observed /
-Inferred / Unknown and tied to an evidence file or class.
+Status: **round 1 filled from CI evidence run 49985227156 (GREEN);
+round 2 (deep census) from CI run 50012411321 (SUCCESS, head
+`25fb13a`, artifact `cricfy-re-3`)** — REA `rea-agents@7.2.0` Android
+route plus a direct JADX decompile and scripted censuses, all on
+GitHub Actions. No local RE was performed; the APK was never
+executed. Every claim below is separated into Observed / Inferred /
+Unknown and tied to an evidence file or class. Round-2 findings are
+in "Deep RE round 2" below; where they supersede round-1 statements,
+the round-1 text is corrected in place and marked as such.
 
 Redaction boundary: no stream URLs, API keys, tokens, Remote Config
 values that are endpoints/secrets, or DRM-bypass details appear in this
 report. Hosts are shapes only (`scheme://host/first-segment` at most,
 usually host only). Config key *names* are reported; values are not.
 
-Evidence bundle (`cricfy-re-2/`):
+Evidence bundles: round 1 (`cricfy-re-2/`) and round 2
+(`cricfy-re-evidence2/`, adding `deep/deep-census.md`,
+`deep/deep-census.json`, `deep/defpackage-mapping.json`,
+`deep/jadx-run.json`). Round-1 contents:
 
 - `census.md` / `census.json` — zip inventory, manifest summary, host
   shapes, SDK fingerprints, signing (apksigner).
@@ -53,11 +60,10 @@ Evidence bundle (`cricfy-re-2/`):
   via CLI (`inspect-android-package`, `inspect-apk-signature`,
   `search-android-classes`, exit 0); the underscore spellings are not
   CLI commands (exit 1).
-- MCP calls that failed on argument filling, not on the target:
-  `open_binary` (snapshot path was filled with the APK path; REA
-  rejected it as non-JSON evidence) and `inspect_artifact`
-  (`artifact_limits` expected an object, got a string). Inventory
-  coverage therefore comes from the census, not from those two calls.
+- MCP calls that failed on argument filling in round 1, not on the
+  target: `open_binary` and `inspect_artifact`. **Superseded in
+  round 2:** both now succeed (see Deep RE round 2 §b); inventory
+  coverage still comes primarily from the censuses.
 - JADX decompiled the whole APK: 6,307 classes, 451 packages, 1,064
   resources (REA bridge `loaded` record; census sources section).
   `rea/jadx.exit.txt` records exit code **3** — JADX finished with
@@ -249,14 +255,17 @@ x86_64), all small (4.4–8.6 KB):
 two files:
 
 - `assets/.profile/size-padding.dat` — 5,242,880 B (exactly 5 MiB).
-  Name and exact size say padding (APK size inflation), alongside a
-  137 B `assets/.profile/cache.dat`. Binary-string scan found no URLs
-  in it.
-- `assets/dataf` — 5,029,775 B, no extension. No app class references
-  the string `dataf`, and the census binary-string scan of it found
-  no hosts. Contents unknown (see Unknown): candidates are an
-  encrypted/obfuscated data blob read from `defpackage`, decoy
-  padding, or both. It is *not* readable channel data as shipped.
+  Round 2 settled its contents: **all zero bytes** (entropy 0, zero
+  ratio 1.0) — pure zero padding for APK size inflation, alongside a
+  137 B structured-binary `assets/.profile/cache.dat`.
+- `assets/dataf` — 5,029,775 B, no extension. No code references the
+  name `dataf`, and no hosts appear in it. Round 2 found it is a
+  **ZIP container** (local-header signature at offset 0, end-of-
+  central-directory record as the final 22 bytes declaring 28
+  entries) whose payload is near-maximal entropy (7.9954 bits/byte,
+  incompressible) — compressed and/or encrypted entry data. Entry
+  names and contents are not in the evidence; see Deep RE round 2
+  §d. It is *not* readable channel data as shipped.
 - Mintegral assets: `assets/template/**` ad templates (video202,
   video904, ec404, big201, ecPlayable, customWebview),
   `mbridge_download_dialog_view.xml`, `rv_binddatas.xml`,
@@ -622,11 +631,11 @@ Ad stack, layered:
    host shape `publishers.ad-maven.com/api`, marker class in
    `defpackage`. AdMaven is a pop/push-style network; integration
    depth beyond the app-id is in `defpackage`.
-3. **AdMob**: census fingerprint is a single marker class in
-   `defpackage` (`googleadservices`/`googlesyndication` host shapes
-   also present); no AdMob app-id meta-data, no `com.google.android.
-   gms.ads` package. Weak evidence — possibly a mediation adapter or
-   dead code. Not proven as a live ad source.
+3. **AdMob — dead/absent (round-2 verdict)**: no
+   `APPLICATION_ID` meta-data, no `MobileAds.initialize`, no ad-load
+   calls, no ad-unit-id shape, zero classes in the `ads_admob`
+   cluster. The round-1 marker/host shapes are residual or mediation
+   code inside other SDKs, not a live ad source.
 4. **House/startup ad**: config keys `start_ad` / `start_ad_action`
    (decoded via `uv2.u()`) shown once per process as a full-screen
    fragment (`fragment_ad`, `startup_ad` tag) over Main/Tv. Content
@@ -752,11 +761,13 @@ directly.
    URLs asynchronously — redirect/header/licence handling at
    minimum. Its existence plus per-source UA/Referer/Origin/licence
    fields implies sources are richer than bare URLs.
-5. **`assets/dataf`** is either an encrypted offline catalogue/
-   fallback, key/config material for `defpackage`, or size padding
-   with non-zero entropy; `size-padding.dat` is plain padding
-   (exact 5 MiB, name says so). Together they are ~10 MB of the
-   20 MB APK — the APK is deliberately fat.
+5. **`assets/dataf`** is a 28-entry ZIP container with
+   high-entropy (compressed/encrypted) payload and no by-name code
+   reference — plausibly an encrypted offline catalogue/fallback or
+   key/config material read via a constructed name or native code,
+   or decoy bulk; `size-padding.dat` is confirmed all-zero padding.
+   Together they are ~10 MB of the 20 MB APK — the APK is
+   deliberately fat.
 6. **`res/DJ.mp4`** is the splash/loading video (splash has an
    animation area; `R.raw.loading_anim` exists). Mapping unproven
    because resource file names are obfuscated.
@@ -773,35 +784,258 @@ directly.
 
 ## Unknown
 
-What static RE of this evidence cannot establish:
+Revised after round 2. First, what round 2 settled (formerly listed
+here as unknown): REA `open_binary`/`inspect_artifact` coverage (both
+now succeed, §b); the exact JADX failure census (83 classes, §a);
+`size-padding.dat` contents (all zero bytes, §d); `dataf` shape (ZIP
+container, 28 entries, high-entropy payload, §d); AdMob status
+(dead/absent, §h); native library inventory and exports (§f);
+defpackage subsystem sizes as far as fingerprinting reaches (§c).
 
-- Live endpoint host(s) for config/catalogue/update (encrypted;
-  no app backend host in census shapes), and whether Firebase
-  Remote Config carries any of it.
-- Runtime config values: update URL/version policy, ad URLs/actions,
-  support wait/interval in production, message text, gate thresholds.
-- Stream sources themselves: providers, URL shapes, header/DRM
-  requirements per source, resolver (`de2`) behaviour.
-- Contents/role of `assets/dataf`; exact role of `res/5g.json`,
-  `res/sR.xml`, `res/DJ.mp4` mapping.
-- Everything inside `defpackage` not visible from call sites:
+What static RE of this evidence still cannot establish, and why:
+
+- **Live endpoint host(s) for config/catalogue/update, and stream
+  sources themselves.** Endpoints are embedded encrypted in
+  `defpackage` and payloads arrive through the signed/encrypted
+  config channel; no app backend host exists in plaintext anywhere
+  in the APK. Whether Firebase Remote Config carries any of it is
+  likewise unproven. Providers, URL shapes, per-source header/DRM
+  requirements and resolver (`de2`) behaviour are inside that
+  channel and inside `defpackage`. This is a boundary of the
+  evidence (and of this report's redaction rules), not a gap a
+  deeper static pass of the same kind closes.
+- **Runtime config values**: update URL/version policy, ad
+  URLs/actions, support wait/interval in production, message text,
+  gate thresholds. Envelope *structure* is now censused (§e);
+  values and keys are withheld by the redaction boundary and, for
+  server-side values, simply not in the APK.
+- **`assets/dataf` entry names and contents.** The container shape
+  is known (§d); the census did not parse its central directory,
+  and no code references it by name, so what the 28 entries hold —
+  and whether anything reads them at runtime — is unknown.
+- **The 3,417 `defpackage` classes in the `other` cluster** (§c):
   fragment internals (events/channels/favourites/playlists/more/
   update/ad), drawer destinations, search semantics, favourites/
-  playlist persistence format, Xtream/M3U parsing details, ad-gate
-  frequency logic, notification generation, edge-policy purpose.
-- Whether AdMob is live or dead code; AdMaven integration depth;
-  Mintegral placements actually enabled.
-- Analytics/ad-id collection on/off (meta-data values redacted);
-  what Firebase projects/accounts back it (ids redacted/absent).
+  playlist persistence format, Xtream/M3U parsing details beyond
+  marker vocabulary, ad-gate frequency logic, notification
+  generation, edge-policy purpose. R8 stripped the names and the
+  fingerprint vocabulary is sparse, so most app logic cannot be
+  assigned to a subsystem from static markers alone.
+- AdMaven integration depth beyond its 5-class cluster and app-id;
+  Mintegral placements actually enabled; analytics/ad-id collection
+  on/off (meta-data values redacted); which Firebase projects back
+  it (ids redacted/absent).
 - Forced vs optional update in production; update signer-check
-  enforcement point.
+  enforcement point; exact role of `res/5g.json`, `res/sR.xml`,
+  `res/DJ.mp4` mapping.
 - Runtime behaviour generally: first-run permission prompts, actual
   ad frequency, playback success rates, TV focus behaviour. The APK
-  was never executed; JADX exit 3 means some `defpackage` method
-  bodies may be mis-decompiled.
+  was never executed; the 83-class JADX failure census (§a) bounds
+  which method bodies may be mis-decompiled.
 - Provenance beyond the download site: who operates the config
   channel, and the relationship between site, signer ("Alex
-  Developer") and app brand.
+  Developer") and app brand. Nothing in the APK identifies the
+  operator.
+
+## Deep RE round 2
+
+Method: CI run **50012411321** (SUCCESS, head `25fb13a`, artifact
+`cricfy-re-3`, downloaded as `cricfy-re-evidence2/`). Same target APK
+(SHA-256 unchanged), same redaction boundary (structure/shape only —
+no URLs, keys, tokens, or decrypted values). One JADX attempt
+(`--show-bad-code --no-debug-info`, 4 threads, 6 GB heap) plus a
+scripted deep census over the decompiled tree, the APK zip, and the
+manifest (`deep/deep-census.md` / `deep-census.json`,
+`deep/defpackage-mapping.json`, `deep/jadx-run.json`), and a re-run
+of the REA MCP calls (`rea/rea-status.json`, `rea/mcp-call-*.json`).
+The APK was not executed. Findings are labelled Observed / Inferred /
+Unknown within each subsection.
+
+### (a) JADX failure census — bounded partial, exactly counted
+
+Observed: 1 attempt, exit code **3**, 6,307 Java files, manifest
+present; log ends "finished with errors, count: **55**". The failure
+census is exact: **83 classes** carry method-not-decompiled (33) or
+decompiled-incorrectly (50) markers — 62 in `defpackage`, the rest in
+AndroidX (RecyclerView, GridLayoutManager, CoordinatorLayout,
+media3 `AspectRatioFrameLayout`, GMS measurement) and Mintegral
+packages (its ExoPlayer2 fork, OkHttp fork, foundation tools).
+906 files carry JADX warnings, 33 carry errors. Inferred: this is a
+bounded partial decompile — class/method inventory is complete, and
+the 83 named classes (listed in `deep-census.json`) are precisely
+where method bodies cannot be trusted; everything else decompiled
+cleanly or with warnings only. That bounds, rather than merely
+qualifies, the round-1 caveat about `defpackage` detail.
+
+### (b) REA coverage — round-1 argument failures fixed
+
+Observed: `rea_ok: true`. All five MCP calls now succeed:
+`inspect_android_package`, `inspect_apk_signature` and
+`search_android_classes` (as in round 1), plus the two that failed
+in round 1 — `open_binary` (first variant rejected for an invalid
+architecture argument; retry with path only succeeded) and
+`inspect_artifact` (succeeded with `artifact_limits` as an object).
+The `mcp-call-*.json` files contain the evidence records
+(`inspect_artifact` and the Android calls carry `evidence_id`
+records; `open_binary` returns a short result record). Inferred:
+round-1's failures were argument-filling in the harness, not target
+resistance; REA coverage of this APK is now complete for the calls
+attempted. Inventory claims in this report still rest on the
+censuses, which are more detailed.
+
+### (c) `defpackage` subsystem clustering — heuristic, mostly unassigned
+
+Method: weighted substring fingerprints (API names, MIME types,
+protocol field names) over decompiled source, threshold 3; per-class
+assignment in `defpackage-mapping.json`. Of 4,272 decompiled
+`defpackage` classes, clustering confidence is: none 3,300, low 659,
+below-threshold 117, medium 105, high 91. Assigned subsystems:
+
+| subsystem | classes | | subsystem | classes |
+|---|---:|---|---|---:|
+| other (unassigned) | 3,417 | | network | 18 |
+| ads_mintegral | 559 | | crypto_config | 15 |
+| ui | 107 | | webview | 10 |
+| player_media3 | 73 | | playlist_xtream_m3u | 6 |
+| firebase_analytics | 28 | | json | 6 |
+| storage_datastore | 26 | | ads_admaven | 5 |
+|  |  | | update | 2 |
+|  |  | | ads_admob | 0 |
+
+Representatives corroborate round-1 call-site reading (ui: `ii0`,
+`gr1`, `rr`, `lh1`, `ll0` — the fragments; player: `xe3`, `dp1`;
+crypto_config: `de2`, `uv2`; update: `hp1`). Honest limit, stated
+plainly: **this is a heuristic map, not a recovered architecture.**
+80% of `defpackage` sits in `other` because R8 stripped names and
+most app classes expose too few fingerprint strings to classify.
+The counts prove where recognisable library/SDK mass lives
+(Mintegral glue, Media3 impls, Firebase, DataStore); they do not
+prove the size or boundaries of the app's own feature logic, which
+is inside the 3,417. Do not read `ui: 107` as "the UI layer is 107
+classes".
+
+### (d) Opaque assets — padding confirmed, `dataf` is a ZIP container
+
+Observed (entropy / magic / reference census over all 22 assets):
+
+| asset | size | entropy | shape |
+|---|---:|---:|---|
+| `assets/.profile/size-padding.dat` | 5,242,880 B | 0.0 | **all zero bytes** — zero padding |
+| `assets/dataf` | 5,029,775 B | 7.9954 | ZIP container, high-entropy payload |
+| `assets/.profile/cache.dat` | 137 B | 6.5047 | structured binary |
+
+`size-padding.dat`: zero-byte ratio 1.0, one distinct byte value —
+the round-1 "opaque padding" is now simply confirmed zero padding
+(APK size inflation, nothing hidden in it).
+
+`dataf`: near-maximal entropy, incompressible (zlib sample ratio
+0.99), all 256 byte values present. Its magic hits are **not**
+incidental: a ZIP local-file header sits at offset 0 and an
+end-of-central-directory record occupies the final 22 bytes,
+declaring **28 entries** (28 local-header signatures found in
+total). The `json_object_start` pattern hits (88) inside the payload
+are incidental byte patterns in high-entropy data. So the shape is
+a ZIP container whose entry payloads are compressed and/or
+encrypted. No code references the name `dataf` (by-name references
+found only for `baseline.prof`/`baseline.profm`, `cache.dat`,
+`metadata.json`, `rv_binddatas.xml`), so if it is read at runtime it
+is via a constructed name or native code. Unknown: entry names,
+entry contents, and whether it is used at all — the census did not
+parse the central directory, and contents are outside this report's
+boundary in any case. `cache.dat` (137 B, mid entropy, one code
+reference in `defpackage.b60`) is structured binary, plausibly a
+profile/cache record; contents unknown.
+
+### (e) Config envelope structure
+
+Observed, structure only: algorithm literals across the tree are
+AES/CBC/PKCS5 (and PKCS7 spelling variants), AES/GCM/NoPadding,
+AES/CTR/NoPadding (Mintegral's cipher), RSA `KeyFactory`,
+HmacSHA256, and SHA-256/384/1 digests. Exactly **1 class** performs
+signature verification (`app.cricfy.tv.utils.a`, the round-1
+envelope verifier; no `initSign` anywhere — signing is server-side),
+**8 classes** touch signing-certificate binding (`utils/a`,
+`SplashActivity`, and six `defpackage` classes including `de2` and
+`hp1`), and **0 classes** declare both `signature` and `data` as
+fields — the envelope is parsed as generic JSON, not a typed model.
+481 distinct JSON field names appear across the tree. Inferred:
+consistent with round 1 — one RSA-signed envelope entry point,
+cert/version-bound key derivation spread across the config, resolver
+and update paths. Values, keys and endpoints remain withheld by
+boundary (and server-side values are not in the APK at all).
+
+### (f) Native libraries
+
+Observed: exactly two library names × 4 ABIs, nothing else native.
+`libdatastore_profile.so` exports only `JNI_OnLoad` on every ABI —
+dynamic registration, i.e. the app-owned disguised verifier/seed
+library of round 1. `libdatastore_shared_counter.so` exports the
+four genuine AndroidX DataStore `NativeSharedCounter` JNI symbols.
+7 Java native declarations exist; `loadLibrary` is called for both
+names (`datastore_profile` from `DataStoreBridge`,
+`datastore_shared_counter` from two `defpackage` classes — so
+DataStore storage is plausibly real, corroborated by the 26-class
+storage_datastore cluster in §c). Census gap, noted not filled: the
+deep census's ELF parser errored on the 64-bit ABIs
+(`IndexError`), leaving their sizes/exports null there; the
+round-2 bundle's `census.json` (readelf) covers them — profile
+7,952 B (arm64) / 8,584 B (x86_64), shared-counter 7,112 B /
+6,224 B, same export shapes. No FFmpeg, no bundled Widevine CDM, no
+ad-SDK `.so`.
+
+### (g) Player internals
+
+Observed: the `androidx.media3.*` packages are thin shells (11
+classes: ui ×5, exoplayer, dash, hls, image, rtsp,
+smoothstreaming ×1 each) with the real implementation in the
+73-class `player_media3` defpackage cluster (§c). HLS, DASH, RTSP
+and SmoothStreaming media-source factories are all present and
+referenced from `defpackage` (e.g. `u80` touches HLS/DASH/RTSP).
+10 classes carry player error/state callbacks — but all 10 are
+inside Mintegral's bundled ExoPlayer2, so they evidence the ad
+player, not app failover; app failover remains as observed in round
+1 from `PlayerActivity`/`FloatingPlayer` themselves. PiP entry is in
+`PlayerActivity` (params helper in `defpackage.ao0`). DRM
+session-manager references exist (24 files, including the Media3
+HLS/DASH/SmoothStreaming factories), but Widevine/PlayReady/
+ClearKey name hits are mostly Mintegral's ExoPlayer2 — DRM *shape*
+is present in the data model and factories; no app-side licence
+flow is proven, and none is reported. Subtitle surface: WebVTT and
+SSA decoder names present (again largely Mintegral's text module;
+one `defpackage` SSA reference), `SubtitleView` in the UI shell.
+Playback-speed (2 files), resize modes (6 files), media session
+(`PlayerActivity` + `defpackage.pp1`) all confirmed. Inferred:
+round-1 player reading stands; round 2 adds protocol breadth
+(RTSP/SmoothStreaming factories are real, not just census markers)
+and locates the implementation mass.
+
+### (h) Ads, playlist/update clusters, surfaces
+
+Observed: Mintegral is 1,795 package classes plus a 559-class
+`defpackage` cluster — by far the largest single subsystem in the
+app. AdMaven cluster is 5 classes (app-id meta-data present).
+**AdMob verdict: dead/absent** — no `APPLICATION_ID` meta-data, no
+`MobileAds.initialize`, no ad-load calls, no ad-unit-id shape,
+`ads_admob` cluster 0; any AdMob-shaped marker is residual/mediation
+code inside other SDKs. Playlist cluster is 6 classes, two at high
+confidence with real M3U vocabulary (`EXTM3U`, `EXTINF`,
+`EXTVLCOPT`, `tvg-logo`, `group-title` in `defpackage.yr`/`hx0`) —
+the M3U parser is genuinely in `defpackage`, as round 1 inferred
+from the UI. Update cluster is 2 classes (`hp1`, `lu0`). Surfaces
+re-confirmed exactly: WebView JavaScript enabled with literal
+`true` ×11, mixed-content mode `0` (always allow) ×7, cleartext
+traffic allowed app-wide; exported components are only
+`SplashActivity`, `ExternalPlaybackActivity`, and AndroidX
+`ProfileInstallReceiver`.
+
+Round-2 net effect: the failure bounds are now exact (§a), REA
+coverage is complete (§b), the padding asset is settled and `dataf`
+has a container shape (§d), AdMob is closed (§h), and the
+`defpackage` map is honest about its own limits (§c). The core
+unknowns — live hosts, stream sources, config values, `dataf`
+contents, the 3,417 unassigned classes, operator identity — remain
+unknown for the reasons given in Unknown above; none of them is
+closable by another static pass of this kind.
 
 ## Feature matrix for the desktop clone
 
@@ -863,13 +1097,15 @@ worth reproducing; "Adapt" = same user need, desktop/legal form;
    content, plus a multi-window floating overlay player service.
 5. Monetisation is layered and aggressive: Mintegral + AdMaven +
    server-driven startup ad + interstitial gate before playback +
-   "support ad" trade (watch/stay → ad-free hours).
+   "support ad" trade (watch/stay → ad-free hours). AdMob is
+   dead/absent (round-2 verdict).
 6. Full self-update channel (config URL, in-app download with
    progress, signer check, FileProvider install) — sideload-only
    distribution, self-signed "Alex Developer" cert, v1+v2+v3.
-7. ~10 MB of the 20 MB APK is two opaque assets (`dataf` 5.0 MB +
-   `size-padding.dat` 5 MiB); catalogue data is not readable in the
-   APK as shipped.
+7. ~10 MB of the 20 MB APK is two bulk assets: `size-padding.dat`
+   (5 MiB, confirmed all zero bytes) and `dataf` (5.0 MB ZIP
+   container, 28 entries, high-entropy payload, no by-name code
+   reference); catalogue data is not readable in the APK as shipped.
 8. User-playlist support is real: M3U URL/file, Xtream login, manual
    streams with UA/Referer/Origin/DRM-licence fields.
 9. No FCM, no account system, restrained permissions except overlay
