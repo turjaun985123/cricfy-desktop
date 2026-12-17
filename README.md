@@ -31,8 +31,8 @@ Each release includes `SHA256SUMS.txt` so you can verify your download.
 ## Features
 
 - **Home / Live** — featured live match, live now, coming up, channels.
-- **Fixtures** — filter by All / Live / Today / Tomorrow / Upcoming /
-  Recent, with counts and auto-refreshing scores.
+- **Fixtures** — filter by All / Live / Today / Finished / Tomorrow /
+  Upcoming, with counts and auto-refreshing scores.
 - **Channels** — browse grouped by category (sport-like categories
   first); import an M3U playlist, an Xtream Codes login, or a single
   stream; quick-open a pasted stream URL with saving optional; remove

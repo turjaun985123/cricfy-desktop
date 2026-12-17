@@ -96,7 +96,7 @@ const DEFAULT_SETTINGS: Settings = {
 const ALLOWED_MAX_HEIGHTS = [0, 360, 480, 720, 1080];
 
 /** Keep in step with package.json / Cargo.toml / tauri.conf.json. */
-const APP_VERSION = "1.0.1";
+const APP_VERSION = "1.0.2";
 
 /* ------------------------------------------------------------------ */
 /* State                                                               */
@@ -106,9 +106,9 @@ type FixtureFilter =
   | "all"
   | "live"
   | "today"
+  | "finished"
   | "tomorrow"
-  | "upcoming"
-  | "recent";
+  | "upcoming";
 
 interface AppState {
   view: View;
@@ -656,12 +656,12 @@ function matchesFixtureFilter(match: Match, filter: FixtureFilter): boolean {
       return match.status === "live";
     case "today":
       return match.dayOffset === 0;
+    case "finished":
+      return match.status === "finished";
     case "tomorrow":
       return match.dayOffset === 1;
     case "upcoming":
       return match.status === "upcoming";
-    case "recent":
-      return match.status === "finished";
   }
 }
 
@@ -963,9 +963,9 @@ function fixturesView(): string {
     { key: "all", label: "All" },
     { key: "live", label: "Live" },
     { key: "today", label: "Today" },
+    { key: "finished", label: "Finished" },
     { key: "tomorrow", label: "Tomorrow" },
     { key: "upcoming", label: "Upcoming" },
-    { key: "recent", label: "Recent" },
   ];
   const filtered = state.matches.filter((m) =>
     matchesFixtureFilter(m, state.fixtureFilter),

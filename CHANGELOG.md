@@ -7,6 +7,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-17
+
+### Changed
+
+- Fixtures event filters aligned with the original app's
+  runtime-verified order (CI emulator): All / Live / Today /
+  Finished / Tomorrow, with counts. The former Recent filter is
+  renamed to Finished (it already matched finished matches), and
+  Upcoming is kept as an extra filter after Tomorrow.
+
 ## [1.0.1] - 2026-12-17
 
 ### Added

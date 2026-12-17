@@ -1245,3 +1245,127 @@ worth reproducing; "Adapt" = same user need, desktop/legal form;
 9. No FCM, no account system, restrained permissions except overlay
    + install-packages; cleartext traffic and mixed-content WebView
    allowed app-wide.
+
+## Deep RE round 4 (runtime/dynamic + deeper static)
+
+CI: run `50047211145` (first pass, both jobs success; dynamic leg
+failed on a script bug, runtime screens blocked by a Pixel Launcher
+ANR dialog, version-diff found no candidate) → one batched fix round
+→ run `50049102645` SUCCESS, both jobs (static+native, runtime+
+dynamic). Evidence artifacts `cricfy-re4-static-2` /
+`cricfy-re4-runtime-2` (redacted, residual scan 0). Boundary held:
+shape only, no stream URLs/keys/config values/backend hosts, no TLS
+interception, no pinning/anti-tamper bypass, no screenshots.
+
+### §o Runtime-proved (emulator, API 34 google_apis x86_64)
+
+- Install + cold launch clean: Splash → MainActivity, am-start
+  total ~3.7 s, no FATAL/ANR in logcat census, debuggable=false,
+  targetSdk 36, 8 granted permissions (network state, wifi state,
+  foreground service + media playback, internet, notifications,
+  overlay, wake lock).
+- **The encrypted catalogue channel works live**: home loaded a real
+  event list at runtime (48 events; All 48 / Live 3 / Today 37 /
+  Finished 2 / Tomorrow 6; sports Football 30, Cricket 11, Boxing 5,
+  Motorsport 2) with countdowns and start times. This proves the
+  config/envelope path end-to-end in shape; no endpoint or value was
+  recorded. Filter label/order correction vs static rounds:
+  **Finished**, order All/Live/Today/Finished/Tomorrow.
+- Favourites screen reachable, empty state "No Favourites Found";
+  bottom tabs Live Events / Sports / Categories; top actions
+  Favourite Channels / Refresh / Search Channels (content-descs).
+- Offline relaunch stays on Splash with an offline panel
+  ("OPEN WIFI SETTINGS / OPEN MOBILE DATA SETTINGS / REFRESH /
+  VERSION: 7.5") — startup is network-gated, no cached catalogue
+  shown offline in this state.
+- Synthetic ExternalPlayback VIEW intent (legal test HLS) opened
+  PlayerActivity ("Show player controls", "No Relevant Content
+  Found" related rail) — exported contract works as mapped.
+- Process shape: ~172 MB RSS / ~67 MB PSS at home; run-as denied
+  (not debuggable), no external-data files.
+- Network byte volumes are whole-emulator `/proc/net/dev` only
+  (uid netstats unavailable in both passes); they include system
+  traffic and prove nothing app-specific. `dataf` logcat mentions
+  (35) are substring noise, not asset-open proof.
+
+### §p Dynamic census: Frida spawn timed out, fallback recorded
+
+Frida 16.7.19 server+client matched, adb root ok, server running,
+but `spawn` timed out waiting for launch (21 s) — consistent with
+anti-instrumentation, emulator spawn friction, or both; not
+distinguished. Per plan, labelled fallback ran: launcher launch,
+`am profile` start accepted (0-byte trace, deleted on-device),
+logcat census (16,100 lines, 94 app-pid), keyword categories
+(network 109, crypto-algorithm 64, player 21, native-datastore 17),
+meminfo shape. **No crypto/network/player API census was obtained**;
+that unknown remains. No hooks dumped values at any point.
+
+### §q Native full (Ghidra decompile-all, 4 targets)
+
+All functions decompiled: profile arm64 22/22, arm32 14/14,
+x86_64 22/22, shared-counter arm64 41/41; round-3 expectations all
+match (5 imports, no canary, SHA-256 K+IV present, JNI d/e/f
+signatures). Cross-ABI: same JNI table/imports/string labels
+(Jaccard 1.0); arm32 has 8 fewer internal functions (inlining).
+State-machine shape (inference): registration → entry → input
+conversion → SHA-256 digest → result encoding, error path aside;
+`f` reaches 5 functions incl. 2 hash-core candidates, `d`/`e` are
+leaf-shaped. Emulation feasibility: `partial_not_established` —
+primitive is standard SHA-256, but input semantics/encoding and
+expected-value source are unknown and were not extracted; no
+bypass implemented.
+
+### §r Version diff: inconclusive
+
+Four mirror pages tried (cricfy.cricket, cricfy.football,
+cricfyapp.pk unreachable, cricfy.to); 25 candidates pooled, 3
+download attempts: HTTP 404, HTTP 522, one malformed srcset
+candidate. No older APK obtained, so no lineage/signer diff.
+Mirror download links are dead/gated from CI egress; this is a
+provenance limit, not evidence about the builds.
+
+### §s SDK SBOM (versions only where provable)
+
+Present: Media3/ExoPlayer, Mintegral, AdMaven (manifest meta-data),
+Firebase core/analytics/crashlytics, AndroidX core/appcompat/
+fragment/recyclerview, Material, OkHttp (Mintegral-bundled
+`thrid.okhttp`), Kotlin stdlib + coroutines, DataStore, Play
+services base + ads-identifier. Absent: Retrofit, Glide, Coil,
+Gson, Moshi, Room, WorkManager, Firebase messaging. Remote-config
+presence is string-marker only (weak). Versions with evidence:
+Firebase Analytics 23.2.0 (low, properties files), Crashlytics
+20.1.1 (low), OkHttp 3.12.13 (medium, UA shape, Mintegral-bundled),
+Kotlin 2.0.0 (low, @Metadata). Misattribution guards: "Media3
+2.8.4" evidence is Mintegral's bundled ExoPlayer2, not the app's
+Media3 version (unknown); ads-identifier 18.0.0 is not AdMob —
+round-2 AdMob-dead verdict stands. Most AndroidX versions unknown.
+
+### §t Clustering v3
+
+v2 reproduced exactly (3,199/4,272). Naive-Bayes shape classifier
+over the 1,073 unassigned: v3-high 521 + v3-medium 408 counted,
+78 low-candidate, 66 still unassigned → **4,128/4,272 assigned**
+(+929, like-for-like vs reproduced v2). Mostly ads_mintegral
+(824) and ui (97). Holdout accuracy 0.933 full / 0.940
+name-ablated; true precision on obfuscated targets likely lower.
+Floor: 66 tiny/sparse R8-synthesised classes are subsystem-neutral.
+
+### §u dataf reader verdict
+
+Static: **candidate** — 2 classes combine asset access with
+zip-stream types (`defpackage.v81`, one Mintegral file class), no
+`dataf` literal anywhere, substring only in `defpackage.aj0`.
+Runtime: no asset-open proof obtained (Frida census failed, maps
+inaccessible). Verdict unchanged: MEMU bundle, reader unproven,
+possibly never read.
+
+### Round-4 unknowns (updated)
+
+Still unknown: live hosts/stream sources/config values (encrypted
+channel + boundary), crypto/network API census (Frida spawn
+timeout), forced-vs-optional update, dataf reader, 66 unassigned
+classes, older-build lineage (mirrors dead from CI), operator
+identity, real-device/TV behaviour. Runtime proved: catalogue
+loads live, filter shape, offline gate, deep-link player, clean
+cold start. App alignment from round 4: Finished filter label/order
+(CricDesk 1.0.2); no other new legal feature found.

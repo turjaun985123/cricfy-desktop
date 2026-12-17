@@ -478,13 +478,13 @@ mod tests {
     }
 
     #[test]
-    fn sample_day_offsets_cover_today_tomorrow_and_recent() {
+    fn sample_day_offsets_cover_today_finished_and_tomorrow() {
         let matches = SampleMatchProvider.matches(0);
         let count = |offset: i32| matches.iter().filter(|m| m.day_offset == offset).count();
         assert_eq!(count(0), 5);
         assert_eq!(count(1), 3);
         assert_eq!(count(-1), 2);
-        // Recent (finished) matches are yesterday's; tomorrow's are upcoming.
+        // Finished matches are yesterday's; tomorrow's are upcoming.
         assert!(matches
             .iter()
             .filter(|m| m.day_offset == -1)

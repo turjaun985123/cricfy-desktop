@@ -25,7 +25,7 @@ pub struct Match {
     pub away_short: String,
     pub status: MatchStatus,
     /// Day relative to today: 0 = today, 1 = tomorrow, -1 = yesterday.
-    /// Drives the Today / Tomorrow / Recent event filters.
+    /// Drives the Today / Finished / Tomorrow event filters.
     pub day_offset: i32,
     /// Human label such as "Today 19:30" or "Tomorrow 15:00".
     pub start_label: String,
