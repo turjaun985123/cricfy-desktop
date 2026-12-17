@@ -83,7 +83,7 @@ fn percent_encode(value: &str) -> String {
 }
 
 /// Build the standard Xtream Codes M3U endpoint for a user-supplied login:
-/// `{server}/get.php?username=..&password=..&type=m3u_plus&output=ts`.
+/// `{server}/get.php?username=..&password=..&type=m3u_plus&output=m3u8`.
 fn xtream_playlist_url(server: &str, username: &str, password: &str) -> Result<String, String> {
     let server = server.trim().trim_end_matches('/');
     let username = username.trim();
@@ -107,7 +107,7 @@ fn xtream_playlist_url(server: &str, username: &str, password: &str) -> Result<S
         );
     }
     Ok(format!(
-        "{server}/get.php?username={}&password={}&type=m3u_plus&output=ts",
+        "{server}/get.php?username={}&password={}&type=m3u_plus&output=m3u8",
         percent_encode(username),
         percent_encode(password)
     ))
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(
             url,
             "http://example.com:8080/get.php?username=alice&password=secret\
-             &type=m3u_plus&output=ts"
+             &type=m3u_plus&output=m3u8"
         );
     }
 
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(
             url,
             "https://example.com/panel/get.php?username=a%20b&password=p%26ss\
-             &type=m3u_plus&output=ts"
+             &type=m3u_plus&output=m3u8"
         );
     }
 
